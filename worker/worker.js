@@ -110,7 +110,8 @@ export default {
       const msg = payload.message;
       const isImageMsg = !!(msg && (msg.photo || (msg.document && /^image\//.test(msg.document.mime_type || ""))));
       const isFileMsg = !!(msg && msg.document && !isImageMsg);
-      if (!cq && !(msg && (msg.text || isImageMsg || isFileMsg))) return new Response("OK");
+      const isVoiceMsg = !!(msg && (msg.voice || msg.audio || msg.video_note));
+      if (!cq && !(msg && (msg.text || isImageMsg || isFileMsg || isVoiceMsg))) return new Response("OK");
 
       const chatId = String(cq ? cq.message?.chat?.id : msg.chat.id);
 
@@ -134,18 +135,28 @@ export default {
         return new Response("OK");
       }
 
-      const text = String(msg.text || msg.caption || "").trim();
+      let text = String(msg.text || msg.caption || "").trim();
       ctx.waitUntil(typing(env, chatId));
 
-      if (!isImageMsg && !isFileMsg && text.startsWith("/")) {
+      if (isVoiceMsg) {
+        await send(env, chatId, "🎤 دارم می‌شنوم...").catch(() => {});
+        const tr = await transcribeVoice(env, msg);
+        if (tr.error) { await send(env, chatId, tr.error); return new Response("OK"); }
+        if (!tr.text) { await send(env, chatId, "چیزی نشنیدم؛ دوباره بفرست."); return new Response("OK"); }
+        await send(env, chatId, `🎤 شنیدم: «${tr.text.slice(0, 600)}»`);
+        text = tr.text;
+        await flushUsage(env);
+      }
+
+      if (!isImageMsg && !isFileMsg && !isVoiceMsg && text.startsWith("/")) {
         await handleCommand(env, chatId, text, msg.message_id);
         return new Response("OK");
       }
 
       let image = null;
       if (isImageMsg) {
-        if (!env.AI_VISION) {
-          await send(env, chatId, "تصویر را دریافت کردم ولی مدل فعلی تصویر نمی‌فهمد. با یک مدل بینا (مثل gemini-3.5-flash) متغیر AI_VISION=1 را بگذار.");
+        if (!(await visionAvailable(env))) {
+          await send(env, chatId, "تصویر را دریافت کردم ولی مدل فعلی تصویر نمی‌فهمد. یک مدل بینا (مثل Gemini) را از «🧩 تیم مدل‌ها» در /model به‌عنوان «چشم» انتخاب کن، یا با یک مدل بینا متغیر AI_VISION=1 را بگذار.");
           return new Response("OK");
         }
         image = await fetchTelegramImage(env, msg);
@@ -205,6 +216,7 @@ async function agentTurn(env, chatId, userText, opts = {}) {
     return await agentTurnInner(env, chatId, userText, died, opts.image || null, opts.file || null);
   } finally {
     await setSetting(env, "turn_started", "0").catch(() => {});
+    await flushUsage(env);
   }
 }
 
@@ -230,6 +242,8 @@ function noteForTool(t, result) {
 
 async function agentTurnInner(env, chatId, userText, died, image, file) {
   const started = Date.now();
+  const visionOk = await visionAvailable(env);
+  const rtTeam = await loadRouter(env).catch(() => null);
   const isContinue = CONTINUE_RE.test(userText.trim());
   const isSystem = userText.startsWith("[سیستم]");
   if (!isContinue && !isSystem && userText.length > 12) {
@@ -273,7 +287,7 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
   }
 
   const system = buildSystemPrompt(env, persona, memories.results, skills.results, services,
-    { task, died, lastFile: file ? null : lastFile, drafts: draftRows.results || [] });
+    { task, died, lastFile: file ? null : lastFile, drafts: draftRows.results || [], team: rtTeam ? { vision: rtTeam.cfg.roles.vision, image: rtTeam.cfg.roles.image || (browseEnabled(services, env) ? "cf" : ""), reviewer: rtTeam.cfg.roles.reviewer } : null });
   const messages = [
     { role: "system", content: system },
     ...(history.results || []).reverse(),
@@ -344,6 +358,12 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
         await send(env, chatId, `🧪 دارم کد ${rc.language} را روی سرور آزمایش اجرا می‌کنم...`).catch(() => {});
         result = await runOnExecutor(env, chatId, rc, false);
       }
+    } else if (tool.tool === "generate_image") {
+      await notifyTool(env, chatId, tool);
+      result = await toolGenerateImage(env, chatId, tool).catch((e) => "خطا در ساخت تصویر: " + e.message);
+    } else if (tool.tool === "consult") {
+      await notifyTool(env, chatId, tool);
+      result = await toolConsult(env, tool).catch((e) => "خطا در مشورت: " + e.message);
     } else if (tool.tool === "send_output") {
       result = await toolSendOutput(env, chatId, tool).catch((e) => "خطا در ارسال خروجی: " + e.message);
     } else if (tool.tool === "send_file") {
@@ -364,7 +384,7 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
     }
     let toolImage = null;
     if (result && typeof result === "object") { toolImage = result.image || null; result = result.text; }
-    if (!["send_file", "run_code", "send_output"].includes(tool.tool)) toolsUsed.push(tool.tool); // ارسال فایل و اجرای کدِ بدون شبکه داده‌ی بیرونی نیستند
+    if (!["send_file", "run_code", "send_output", "generate_image", "consult"].includes(tool.tool)) toolsUsed.push(tool.tool); // ارسال فایل و اجرای کدِ بدون شبکه داده‌ی بیرونی نیستند
     // گزارش پیشرفت در تاریخچه، تا اگر نوبت قطع شد بشود از همان‌جا ادامه داد
     await saveMessage(env, chatId, "assistant", "(گزارش داخلی) " + noteForTool(tool, result));
 
@@ -374,7 +394,7 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
       (last
         ? `حالا پاسخ نهایی را به کاربر بده و دیگر ابزار نخواه. قالب ${LEARN_MARK} را فراموش نکن.`
         : `اگر برای تکمیل کار ابزار دیگری لازم است بخواه؛ وگرنه پاسخ نهایی را بده. قالب ${LEARN_MARK} را فراموش نکن.`);
-    const toolMsg = (toolImage && env.AI_VISION)
+    const toolMsg = (toolImage && visionOk)
       ? { role: "user", content: [{ type: "text", text: resultText }, { type: "image_url", image_url: { url: `data:${toolImage.mime};base64,${toolImage.b64}` } }] }
       : { role: "user", content: resultText };
     if (Array.isArray(toolMsg.content)) toolImgMsg = toolMsg;
@@ -414,12 +434,16 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
     }
   }
   await setSetting(env, "last_reflection", debug);
+  if (trace.visionNotes && trace.visionNotes.length) {   // توضیح تصویر در تاریخچه می‌ماند تا سؤال‌های بعدی هم بدانند تصویر چه بود
+    await saveMessage(env, chatId, "assistant", `(گزارش داخلی) توضیح تصویر (${trace.vision}): ${trace.visionNotes[0].slice(0, 1200)}`);
+  }
   await saveMessage(env, chatId, "assistant", `${finalReply}\n${LEARN_MARK} ${learnRaw.trim() || "{}"}`);
 
   let out = (died ? "ℹ️ دفعه‌ی قبل کار وسط راه قطع شده بود (محدودیت زمان یا منابع ورکر). ادامه می‌دهم.\n\n" : "") +
     (trace.fallback ? `↩️ (مدل اصلی در دسترس نبود؛ پاسخ از مدل پشتیبان: ${trace.fallback})\n\n` : "") +
     finalReply + proposal;
   if (applied.summary.length && showLearn !== "0") out += `\n\n🧠 ${applied.summary.join(" · ")}`;
+  if (trace.model && (await getSetting(env, "show_model")) === "1") out += `\n\n🤖 ${trace.model}`;
   return { text: out, markup };
 }
 
@@ -451,7 +475,13 @@ function buildSystemPrompt(env, persona, memories, skills, services, extra = {})
     p += "\n## پیش‌نویس‌های ناتمام (فایل‌های چندبخشی)\n" + extra.drafts.map((d) =>
       `- ${d.name}: ${d.n} بخش (آخرین: part ${d.maxp})، ${d.chars} کاراکتر. اگر کاربر گفت «ادامه بده»، با send_file و part:${d.maxp + 1} ادامه بده.`).join("\n") + "\n";
   }
-  return p + FORMAT_RULES + FILE_RULES + (execEnabled(env) ? EXEC_RULES : "") + (browseEnabled(services, env) ? BROWSE_RULES : "");
+  let team = "";
+  if (extra.team) {
+    if (extra.team.vision) team += `- تصویرها را یک مدل بینا (${extra.team.vision}) برایت توضیح می‌دهد (شامل متن داخل تصویر)؛ توضیح با برچسب [توضیح تصویر ...] می‌آید. آن را مثل دیدن خود تصویر در نظر بگیر.\n`;
+    if (extra.team.image) team += `- ${TOOL_MARK} {"tool":"generate_image","prompt":"توصیف دقیق تصویر (ترجیحاً انگلیسی)","size":"1024x1024"}\n  تصویر ساخته و مستقیم برای کاربر فرستاده می‌شود؛ فقط وقتی کاربر عکس/تصویر/لوگو خواست.\n`;
+    if (extra.team.reviewer) team += `- ${TOOL_MARK} {"tool":"consult","prompt":"کد/طرح + سؤال دقیق"}\n  نظر یک مدل داور دیگر را می‌گیری؛ برای کد مهم، باگ سخت یا تصمیم مهم قبل از تحویل مفید است. نتیجه را خودت بررسی و در پاسخ لحاظ کن.\n`;
+  }
+  return p + FORMAT_RULES + FILE_RULES + (execEnabled(env) ? EXEC_RULES : "") + (browseEnabled(services, env) ? BROWSE_RULES : "") + (team ? "\n## تیم مدل‌ها (همکاران تو)\n" + team : "");
 }
 
 function splitReply(raw) {
@@ -470,7 +500,7 @@ function parseMarkedTool(raw) {
   if (j >= 0) seg = seg.slice(0, j);
   // ابتدا فقط خط اول (برای حالتی که کد بعد از آن آمده)، بعد کل متن
   const t = parseJSON(seg.split("\n")[0]) || parseJSON(seg);
-  if (!t || !["web_search", "read_url", "http_request", "search_history", "deploy_worker", "send_file", "read_file", "edit_file", "run_code", "send_output", "browse", "view_page"].includes(t.tool)) return null;
+  if (!t || !["web_search", "read_url", "http_request", "search_history", "deploy_worker", "send_file", "read_file", "edit_file", "run_code", "send_output", "browse", "view_page", "generate_image", "consult"].includes(t.tool)) return null;
   if (t.tool === "deploy_worker" && typeof t.code !== "string") {
     const m = seg.match(/```(?:js|javascript|mjs)?\s*\n([\s\S]*?)```/i);
     if (m) t.code = m[1];
@@ -491,7 +521,7 @@ function parseXmlTool(raw) {
   const name = o.name || o.tool || (o.function && o.function.name);
   let args = o.arguments || o.parameters || (o.function && o.function.arguments) || {};
   if (typeof args === "string") args = parseJSON(args) || {};
-  if (!["web_search", "read_url", "http_request", "search_history", "deploy_worker", "send_file", "read_file", "edit_file", "run_code", "send_output", "browse", "view_page"].includes(name)) return null;
+  if (!["web_search", "read_url", "http_request", "search_history", "deploy_worker", "send_file", "read_file", "edit_file", "run_code", "send_output", "browse", "view_page", "generate_image", "consult"].includes(name)) return null;
   const t = { ...args, tool: name };
   if (t.tool === "deploy_worker" && typeof t.code !== "string") {
     const c = raw.match(/```(?:js|javascript|mjs)?\s*\n([\s\S]*?)```/i);
@@ -549,6 +579,8 @@ async function notifyTool(env, chatId, t) {
   else if (t.tool === "read_file") line = `📂 خواندن بخش بعدی فایل...`;
   else if (t.tool === "browse") line = `🌐 ${t.action === "screenshot" ? "اسکرین‌شات از" : "باز کردن"}: ${String(t.url || "").slice(0, 70)}`;
   else if (t.tool === "view_page") line = `📄 دیدن صفحه‌ی ${t.page || 1} از PDF...`;
+  else if (t.tool === "generate_image") line = "🎨 دارم تصویر می‌سازم...";
+  else if (t.tool === "consult") line = "🔍 نظر داور را می‌پرسم...";
   if (line) await send(env, chatId, line).catch(() => {});
   await typing(env, chatId).catch(() => {});
 }
@@ -784,6 +816,8 @@ ${skills.results.map((s) => `${s.name}: ${s.instructions}`).join("\n")}`;
 
   await env.DB.prepare("DELETE FROM pending WHERE created_at < ?").bind(Date.now() - 86400000).run();
 
+  await refreshAllProviders(env).catch((e) => console.error("model refresh failed", e));
+  await flushUsage(env);
   await backupToGitHub(env).catch((e) => console.error("backup failed", e));
 
   // جمعه‌ها (UTC) گزارش هفتگی
@@ -829,7 +863,7 @@ async function handleCommand(env, chatId, text, msgId) {
         "/learn متن ← یک دستور/اسکیل مستقیم یاد بده\n/delskill نام ← حذف اسکیل\n/forget شماره ← حذف یک حافظه\n" +
         "/reset پاک کردن تاریخچه گفتگو\n/report گزارش یادگیری هفته\n/quiet و /verbose نمایش یا پنهان کردن پیام «🧠 یاد گرفتم»\n" +
         "/connect نام آدرس توکن ← اتصال یک سرویس\n/services سرویس‌های متصل\n/disconnect نام ← قطع و حذف توکن\n/audit تاریخچه کارهایی که روی سرویس‌ها کردم\n" +
-        "/model وضعیت مدل اصلی و پشتیبان (/model test برای تست زنده)\n/exec تست سرور اجرای کد\n/file اطلاعات فایل اخیر و پیش‌نویس‌ها\n/drafts پیش‌نویس‌های چندبخشی\n/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
+        "/addkey نام کلید ← افزودن کلید یک سرویس مدل (openrouter, groq, gemini, cerebras, mistral, tokenharbor)\n/models فهرست مدل‌های رایگان | /model use شماره | /model auto\n/keys کلیدها | /removekey نام | /who on|off | /usage مصرف مدل‌ها\n/model وضعیت مدل‌ها (/model test برای تست زنده)\n/exec تست سرور اجرای کد\n/file اطلاعات فایل اخیر و پیش‌نویس‌ها\n/drafts پیش‌نویس‌های چندبخشی\n/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
 
     case "/skills": {
       const r = await env.DB.prepare("SELECT name, instructions FROM skills ORDER BY name").all();
@@ -940,32 +974,34 @@ async function handleCommand(env, chatId, text, msgId) {
       return send(env, chatId, `✅ سرویس «${name}» متصل شد و توکن رمزنگاری و ذخیره شد. پیام حاوی توکن را پاک کردم.\nمی‌توانی بگویی مثلاً «ریپوهای من را در ${name} نشان بده».`);
     }
 
-    case "/model": {
-      const host = (u) => { try { return new URL(u).host; } catch { return u || "؟"; } };
-      const missing = FALLBACK_VARS.filter((k) => !env[k]);
-      let t = `🧠 مدل اصلی: ${env.AI_MODEL || "؟"} @ ${host(env.AI_API_URL)}\n`;
-      t += missing.length === 3 ? "↩️ پشتیبان: تنظیم نشده\n"
-        : missing.length ? `↩️ پشتیبان: ناقص ❌ و غیرفعال. این متغیرها دیده نشدند: ${missing.join("، ")}\n(اسم‌ها باید دقیقاً همین‌ها باشند و بعد از افزودن Deploy بزنی)\n`
-        : `↩️ پشتیبان: ${env.AI_FALLBACK_MODEL} @ ${host(env.AI_FALLBACK_URL)} ✅ فعال\n`;
-      t += `👁 بینایی (AI_VISION): ${env.AI_VISION ? "روشن" : "خاموش"}\n`;
-      let ev = null;
-      try { ev = JSON.parse((await getSetting(env, "fallback_event")) || "null"); } catch {}
-      t += ev ? `\nآخرین بار که پشتیبان وارد شد: ${Math.round((Date.now() - ev.ts) / 60000)} دقیقه پیش\nدلیل خطای اصلی: ${ev.reason}\n` : "\nتا حالا پشتیبان لازم نشده است.\n";
+    case "/model":
+      return sendView(env, chatId, await cmdModel(env, chatId, arg));
 
-      if (arg === "test") {
-        const probe = async (cfg) => {
-          const t0 = Date.now();
-          const r = await callProvider(cfg, [{ role: "user", content: "فقط کلمه‌ی OK را بنویس." }], { max_tokens: 300, temperature: 0 }, 1);
-          return isAIError(r) ? `❌ ${String(r).slice(AI_ERR.length + 1, AI_ERR.length + 160)}` : `✅ پاسخ داد (${((Date.now() - t0) / 1000).toFixed(1)} ثانیه)`;
-        };
-        t += `\n🔬 تست زنده:\nاصلی: ${await probe({ url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT })}\n`;
-        t += missing.length === 0
-          ? `پشتیبان: ${await probe({ url: env.AI_FALLBACK_URL, key: env.AI_FALLBACK_KEY, model: env.AI_FALLBACK_MODEL })}\n`
-          : "پشتیبان: (تنظیم نشده/ناقص)\n";
-      } else {
-        t += "\nبرای تست زنده‌ی هر دو مدل: /model test";
-      }
-      return send(env, chatId, t);
+    case "/addkey":
+      return sendView(env, chatId, await cmdAddKey(env, chatId, arg, msgId));
+
+    case "/keys":
+      return send(env, chatId, await cmdKeys(env));
+
+    case "/removekey":
+      return send(env, chatId, await cmdRemoveKey(env, arg));
+
+    case "/refreshmodels":
+      return send(env, chatId, await cmdRefresh(env, arg));
+
+    case "/models":
+      return sendView(env, chatId, await cmdModels(env, arg));
+
+    case "/usage":
+      return send(env, chatId, await usageReport(env, Math.min(30, Math.max(1, parseInt(arg, 10) || 1))));
+
+    case "/team":
+      return sendView(env, chatId, await renderTeamPanel(env));
+
+    case "/who": {
+      const on = /^(on|روشن|1)$/i.test(arg);
+      await setSetting(env, "show_model", on ? "1" : "0");
+      return send(env, chatId, on ? "از این به بعد زیر هر پاسخ می‌نویسم کدام مدل جواب داده (🤖)." : "نمایش نام مدل زیر پاسخ‌ها خاموش شد.");
     }
 
     case "/file": {
@@ -1046,7 +1082,7 @@ async function handleCommand(env, chatId, text, msgId) {
 let primarySkipUntil = 0;
 const FALLBACK_VARS = ["AI_FALLBACK_URL", "AI_FALLBACK_KEY", "AI_FALLBACK_MODEL"];
 
-async function callAI(env, messages, opts = {}) {
+async function callAILegacy(env, messages, opts = {}) {
   const primaryCfg = { url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT };
   const hasFb = FALLBACK_VARS.every((k) => !!env[k]);
   const skipPrimary = hasFb && Date.now() < primarySkipUntil;
@@ -1106,7 +1142,12 @@ async function callProvider(cfg, messages, opts, attempts) {
       let data = null;
       try { data = JSON.parse(text); } catch {}
       const content = data?.choices?.[0]?.message?.content;
-      if (res.ok && content && content.trim()) return content;
+      if (res.ok && content && content.trim()) {
+        const u = data?.usage || {};
+        recordUsage(`env:${cfg.model}`, "main", "ok", 0, u.prompt_tokens ?? Math.round(JSON.stringify(messages).length / 3), u.completion_tokens ?? Math.round(content.length / 3));
+        return content;
+      }
+      recordUsage(`env:${cfg.model}`, "main", "fail", 0, 0, 0);
       last = `HTTP ${res.status}: ${text.slice(0, 400)}${res.ok && !content ? " (پاسخ خالی)" : ""}`;
     } catch (e) {
       last = "network: " + e.message;
@@ -1332,7 +1373,9 @@ async function ensureSchema(env) {
     q("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, chat_id TEXT, kind TEXT, payload TEXT, created_at INTEGER)"),
     q("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, service TEXT, method TEXT, url TEXT, status INTEGER, approved INTEGER)"),
     q("CREATE TABLE IF NOT EXISTS drafts (name TEXT, part INTEGER, content TEXT, ts INTEGER, PRIMARY KEY (name, part))"),
-    q("CREATE TABLE IF NOT EXISTS blobs (id TEXT, idx INTEGER, data TEXT, PRIMARY KEY (id, idx))")
+    q("CREATE TABLE IF NOT EXISTS blobs (id TEXT, idx INTEGER, data TEXT, PRIMARY KEY (id, idx))"),
+    q("CREATE TABLE IF NOT EXISTS providers (name TEXT PRIMARY KEY, kind TEXT, base_url TEXT, key_enc TEXT, catalog TEXT, state TEXT, cooldown_until INTEGER, ts INTEGER)"),
+    q("CREATE TABLE IF NOT EXISTS usage (day TEXT, model TEXT, role TEXT, reqs INTEGER, ok INTEGER, fail INTEGER, ptok INTEGER, ctok INTEGER, ms INTEGER, PRIMARY KEY (day, model, role))")
   ]);
   schemaReady = true;
 }
@@ -1467,6 +1510,7 @@ async function requestApproval(env, chatId, userText, tool, prep) {
 }
 
 async function handleCallback(env, cq) {
+  if (String(cq.data || "").startsWith("m:")) return await handleModelCallback(env, cq);
   const chatId = String(cq.message.chat.id);
   const [act, id] = String(cq.data || "").split(":");
   await tg(env, "answerCallbackQuery", { callback_query_id: cq.id }).catch(() => {});
@@ -1671,7 +1715,7 @@ async function fetchTelegramFile(env, msg, chatId) {
     let head = String(first.j.text || "").trim();
     if (info.note === "scanned" || (info.kind === "pdf" && head.replace(/--- صفحه \d+ ---/g, "").trim().length < 20)) {
       head = "(این PDF لایه‌ی متنی ندارد؛ احتمالاً اسکن‌شده است. " +
-        (env.AI_VISION ? "با ابزار view_page هر صفحه را به‌صورت تصویر ببین و بخوان.)" : "برای خواندنش مدل بینا و AI_VISION=1 لازم است؛ این را به کاربر بگو.)");
+        ((await visionAvailable(env)) ? "با ابزار view_page هر صفحه را به‌صورت تصویر ببین و بخوان.)" : "برای خواندنش مدل بینا و AI_VISION=1 لازم است؛ این را به کاربر بگو.)");
     } else if (info.chars > MAX_FILE_CHARS) {
       head += `\n…[فقط ${MAX_FILE_CHARS} کاراکتر اول از ${info.chars} کاراکتر نشان داده شد. بقیه را با read_file بخوان (offset=${MAX_FILE_CHARS}) یا با find دنبال بخش لازم بگرد. برای تحلیل داده‌ی بزرگ از run_code با with_file استفاده کن. نگو «نتوانستم بقیه را بخوانم».]`;
     }
@@ -2051,7 +2095,7 @@ async function readDoc(env, chatId, t) {
 
 // نمایش یک صفحه‌ی PDF به‌صورت تصویر برای مدل بینا (مثلاً PDF اسکن‌شده)
 async function viewPage(env, chatId, t) {
-  if (!env.AI_VISION) return "دیدن صفحه به‌صورت تصویر به مدل بینا نیاز دارد (AI_VISION=1). این را به کاربر بگو.";
+  if (!(await visionAvailable(env))) return "دیدن صفحه به‌صورت تصویر به مدل بینا نیاز دارد (نقش «بینا» در /model ← تیم مدل‌ها، یا AI_VISION=1). این را به کاربر بگو.";
   if (!execEnabled(env)) return "سرور اجرای کد تنظیم نشده است.";
   const page = Math.min(5000, Math.max(1, parseInt(t.page, 10) || 1));
   const ens = await ensureDoc(env, chatId);
@@ -2363,8 +2407,943 @@ async function toolBrowse(env, chatId, t) {
   const sentOk = (await sendPhoto(env, chatId, "screenshot.jpg", bytes, url.href).catch(() => false)) ||
     (await sendDocument(env, chatId, "screenshot.jpg", bytes, url.href).catch(() => false));
   const info = `اسکرین‌شات ${url.href} (${Math.round(bytes.length / 1024)} کیلوبایت) ${sentOk ? "برای کاربر ارسال شد" : "گرفته شد ولی ارسال به تلگرام ناموفق بود"}.`;
-  if (env.AI_VISION && bytes.length <= 1500000) {
+  const vis = await visionAvailable(env);
+  if (vis && bytes.length <= 1500000) {
     return { text: info + " تصویر پیوست است؛ آنچه می‌بینی را توضیح بده.", image: { mime: "image/jpeg", b64: bytesToB64(bytes) } };
   }
-  return info + (env.AI_VISION ? " (تصویر برای مدل بزرگ بود و فقط برای کاربر فرستاده شد.)" : " (مدل فعلی تصویر نمی‌بیند؛ فقط برای کاربر فرستاده شد.)");
+  return info + (vis ? " (تصویر برای مدل بزرگ بود و فقط برای کاربر فرستاده شد.)" : " (مدل فعلی تصویر نمی‌بیند؛ فقط برای کاربر فرستاده شد.)");
+}
+
+// گزارش و تست مدل‌های متغیرهای محیطی (AI_*)
+async function legacyModelReport(env, arg) {
+      const host = (u) => { try { return new URL(u).host; } catch { return u || "؟"; } };
+      const missing = FALLBACK_VARS.filter((k) => !env[k]);
+      let t = `🧠 مدل اصلی: ${env.AI_MODEL || "؟"} @ ${host(env.AI_API_URL)}\n`;
+      t += missing.length === 3 ? "↩️ پشتیبان: تنظیم نشده\n"
+        : missing.length ? `↩️ پشتیبان: ناقص ❌ و غیرفعال. این متغیرها دیده نشدند: ${missing.join("، ")}\n(اسم‌ها باید دقیقاً همین‌ها باشند و بعد از افزودن Deploy بزنی)\n`
+        : `↩️ پشتیبان: ${env.AI_FALLBACK_MODEL} @ ${host(env.AI_FALLBACK_URL)} ✅ فعال\n`;
+      t += `👁 بینایی (AI_VISION): ${env.AI_VISION ? "روشن" : "خاموش"}\n`;
+      let ev = null;
+      try { ev = JSON.parse((await getSetting(env, "fallback_event")) || "null"); } catch {}
+      t += ev ? `\nآخرین بار که پشتیبان وارد شد: ${Math.round((Date.now() - ev.ts) / 60000)} دقیقه پیش\nدلیل خطای اصلی: ${ev.reason}\n` : "\nتا حالا پشتیبان لازم نشده است.\n";
+
+      if (arg === "test") {
+        const probe = async (cfg) => {
+          const t0 = Date.now();
+          const r = await callProvider(cfg, [{ role: "user", content: "فقط کلمه‌ی OK را بنویس." }], { max_tokens: 300, temperature: 0 }, 1);
+          return isAIError(r) ? `❌ ${String(r).slice(AI_ERR.length + 1, AI_ERR.length + 160)}` : `✅ پاسخ داد (${((Date.now() - t0) / 1000).toFixed(1)} ثانیه)`;
+        };
+        t += `\n🔬 تست زنده:\nاصلی: ${await probe({ url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT })}\n`;
+        t += missing.length === 0
+          ? `پشتیبان: ${await probe({ url: env.AI_FALLBACK_URL, key: env.AI_FALLBACK_KEY, model: env.AI_FALLBACK_MODEL })}\n`
+          : "پشتیبان: (تنظیم نشده/ناقص)\n";
+      } else {
+        t += "\nبرای تست زنده‌ی هر دو مدل: /model test";
+      }
+      return t;
+}
+
+
+// ==================== روتر مدل (مثل 9Router، داخل خود ربات) ====================
+// کلید سرویس‌ها را با /addkey در چت می‌دهی؛ ربات مدل‌ها را کشف می‌کند، رایگان‌ها را جدا می‌کند،
+// و در حالت خودکار چند مدل رایگان را هم‌زمان صدا می‌زند و جواب اولین موفق را برمی‌دارد.
+
+const PRESETS = {
+  openrouter: { base: "https://openrouter.ai/api/v1", tier: false },
+  groq: { base: "https://api.groq.com/openai/v1", tier: true },
+  cerebras: { base: "https://api.cerebras.ai/v1", tier: true },
+  gemini: { base: "https://generativelanguage.googleapis.com/v1beta/openai", tier: true },
+  mistral: { base: "https://api.mistral.ai/v1", tier: true },
+  tokenharbor: { base: "https://tokenharbor.ai/v1", tier: false }
+};
+const GEN_RE = /(dall-?e|gpt-image|imagen|flux|stable-diffusion|sdxl|image-gen|image-preview|-image\b)/i;
+const STT_RE = /(whisper|transcribe|parakeet)/i;
+const SKIP_RE = /(tts|orpheus|embed|guard|moderat|rerank|veo|lyria|realtime|aqa|safeguard|speech|audio)/i;
+const VISION_RE = /(vision|-vl\b|-vl-|vl-|gemini|gpt-4o|gpt-4\.1|gpt-5|llama-4|pixtral|llava|gemma-3|claude)/i;
+const ROUTER_TTL = 20000;
+let routerCache = null;
+const resetRouter = () => { routerCache = null; };
+const safeJson = (t, d) => { try { return JSON.parse(t) ?? d; } catch { return d; } };
+
+// نوع هر مدل: c = چت (پیش‌فرض)، g = ساخت تصویر، s = تبدیل گفتار به متن. بقیه (tts، embedding، ...) کنار گذاشته می‌شوند
+function parseCatalog(kind, j) {
+  const rows = Array.isArray(j.data) ? j.data : Array.isArray(j.models) ? j.models : [];
+  const preset = PRESETS[kind];
+  const out = [];
+  for (const m of rows) {
+    const id = String(m.id || m.name || "").replace(/^models\//, "");
+    if (!id || m.active === false) continue;
+    const arch = m.architecture || {};
+    const outMods = Array.isArray(arch.output_modalities) && arch.output_modalities.length ? arch.output_modalities : null;
+    let t = "c";
+    if (STT_RE.test(id)) t = "s";
+    else if (GEN_RE.test(id) || (outMods && !outMods.includes("text"))) t = "g";
+    else if (SKIP_RE.test(id)) continue;
+    const zero = m.pricing && Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0;
+    const free = /:free$/i.test(id) || !!zero || !!(preset && preset.tier);
+    const vision = Array.isArray(arch.input_modalities) ? arch.input_modalities.includes("image") : VISION_RE.test(id);
+    const e = { i: id, f: free ? 1 : 0, v: vision ? 1 : 0, c: m.context_length || m.context_window || m.max_context_length || 0 };
+    if (t !== "c") e.t = t;
+    out.push(e);
+  }
+  out.sort((a, b) => b.f - a.f);        // رایگان‌ها اول (برای سقف ۵۰۰ مدل)
+  return out.slice(0, 500);
+}
+
+async function discoverModels(base, key, kind) {
+  let res;
+  try {
+    res = await fetch(base + "/models", { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(20000) });
+  } catch (e) { return { error: "اتصال ناموفق: " + e.message }; }
+  const text = await res.text();
+  if (!res.ok) return { error: res.status === 401 || res.status === 403 ? `کلید نامعتبر است (HTTP ${res.status})` : `HTTP ${res.status}: ${text.slice(0, 150)}` };
+  const j = safeJson(text, null);
+  if (!j) return { error: "پاسخ /models به‌صورت JSON نبود؛ آدرس پایه درست است؟" };
+  const catalog = parseCatalog(kind, j);
+  if (!catalog.length) return { error: "هیچ مدل چتی پیدا نشد." };
+  return { catalog };
+}
+
+async function loadRouter(env, fresh = false) {
+  if (!fresh && routerCache && Date.now() - routerCache.ts < ROUTER_TTL) return routerCache;
+  const rows = (await env.DB.prepare("SELECT name, kind, base_url, key_enc, catalog, state, cooldown_until FROM providers ORDER BY name").all()).results;
+  const sv = Object.fromEntries((await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('model_mode', 'model_pin', 'model_race', 'role_vision', 'role_image', 'role_stt', 'role_reviewer')").all()).results.map((r) => [r.key, r.value]));
+  const providers = rows.map((r) => ({
+    name: r.name, kind: r.kind, base: r.base_url, keyEnc: r.key_enc,
+    catalog: safeJson(r.catalog, []), state: safeJson(r.state, {}), cd: r.cooldown_until || 0
+  }));
+  routerCache = {
+    ts: Date.now(), providers,
+    cfg: {
+      mode: providers.length ? sv.model_mode || "env" : "env", pin: sv.model_pin || "", race: Math.min(4, Math.max(1, parseInt(sv.model_race || "2", 10) || 2)),
+      roles: { vision: sv.role_vision || "", image: sv.role_image || "", stt: sv.role_stt || "", reviewer: sv.role_reviewer || "" }
+    }
+  };
+  return routerCache;
+}
+
+// امتیاز تقریبی کیفیت از روی نام مدل (حدسی است، نه معیار علمی): مدل‌های بزرگ‌تر بالاتر
+function modelScore(id) {
+  const x = id.toLowerCase();
+  let s = 50;
+  if (/(405b|671b|480b|397b|235b|253b|120b|110b)/.test(x)) s += 35;
+  else if (/(70b|72b|65b|90b|maverick|large|-pro\b|pro-)/.test(x)) s += 25;
+  else if (/(32b|30b|27b|flash|medium|mixtral|gpt-oss)/.test(x)) s += 12;
+  else if (/(\b1b|\b2b|\b3b|\b4b|\b7b|\b8b|\b9b|12b|mini|tiny|nano|lite|small)/.test(x)) s -= 20;
+  if (/(deepseek|qwen3|llama-3\.3|llama-4|gemini|gpt-oss|glm|kimi|mistral-large)/.test(x)) s += 8;
+  if (/(reasoning|thinking|-r1\b)/.test(x)) s -= 8;      // برای ایجنت کند و سنگین
+  if (/(preview|exp\b|beta)/.test(x)) s -= 5;
+  return s;
+}
+
+function entryList(p) {
+  return p.catalog.map((e) => {
+    const st = p.state[e.i] || {};
+    return {
+      key: `${p.name}/${e.i}`, provider: p.name, id: e.i, free: !!e.f, vision: !!e.v, ctx: e.c || 0, type: e.t || "c",
+      score: modelScore(e.i) - (st.fails || 0) * 6 - ((st.ms || 0) > 9000 ? 8 : 0) + (st.ok && !st.fails ? 3 : 0),
+      cd: st.cd || 0, fails: st.fails || 0, ms: st.ms || 0, p
+    };
+  });
+}
+
+function buildCandidates(rt, needVision) {
+  const now = Date.now(), { cfg, providers } = rt;
+  let all = [];
+  for (const p of providers) {
+    if (p.cd > now) continue;                                  // کلید این سرویس مشکل دارد
+    all.push(...entryList(p).filter((x) => x.type === "c" && (x.free || x.key === cfg.pin)));
+  }
+  if (needVision) { const v = all.filter((x) => x.vision); if (v.length) all = v; }
+  let ready = all.filter((x) => x.cd <= now);
+  if (!ready.length) ready = [...all].sort((a, b) => a.cd - b.cd).slice(0, 3);  // همه در استراحت: کم‌استراحت‌ترین‌ها
+  ready.sort((a, b) => b.score - a.score);
+  if (cfg.mode === "pin") {
+    const pinned = all.find((x) => x.key === cfg.pin);
+    if (pinned && pinned.cd <= now) ready = [pinned, ...ready.filter((x) => x.key !== cfg.pin)];
+  }
+  return ready;
+}
+
+// تا حد امکان از سرویس‌های مختلف انتخاب کن (سهمیه‌ی یک سرویس همه را نخواباند)
+function pickBatch(cands, attempted, size) {
+  const rest = cands.filter((c) => !attempted.has(c.key));
+  const batch = [], used = new Set();
+  for (const c of rest) { if (batch.length >= size) break; if (!used.has(c.provider)) { batch.push(c); used.add(c.provider); } }
+  for (const c of rest) { if (batch.length >= size) break; if (!batch.includes(c)) batch.push(c); }
+  return batch;
+}
+
+const stripImages = (messages) => messages.map((m) => Array.isArray(m.content)
+  ? { ...m, content: m.content.filter((x) => x.type === "text").map((x) => x.text).join("\n") + "\n[تصویر حذف شد: مدل‌های موجود تصویر نمی‌فهمند]" }
+  : m);
+
+async function saveProvider(env, p) {
+  await env.DB.prepare("UPDATE providers SET state = ?, cooldown_until = ? WHERE name = ?").bind(JSON.stringify(p.state), p.cd || 0, p.name).run();
+}
+
+async function markOk(env, c, ms) {
+  const st = c.p.state[c.id] || {};
+  const dirty = (st.fails || 0) > 0 || (st.cd || 0) > 0;
+  c.p.state[c.id] = { ...st, fails: 0, cd: 0, err: "", ms: st.ms ? Math.round(st.ms * 0.7 + ms * 0.3) : ms, ok: Date.now() };
+  if (dirty) await saveProvider(env, c.p).catch(() => {});
+}
+
+async function markFail(env, c, r) {
+  const now = Date.now(), p = c.p, st = p.state[c.id] || {};
+  if (r.status === 401 || r.status === 403) { p.cd = now + 3600000; await saveProvider(env, p).catch(() => {}); return; }
+  const fails = (st.fails || 0) + 1;
+  let cd;
+  if ([400, 404, 422].includes(r.status)) cd = 6 * 3600000;                       // مدل با این درخواست سازگار نیست
+  else if (r.status === 429) cd = Math.min(15 * 60000, 60000 * 2 ** (fails - 1));  // سهمیه/محدودیت
+  else cd = Math.min(10 * 60000, 30000 * 2 ** (fails - 1));                       // خطای سرور/timeout
+  p.state[c.id] = { ...st, fails, cd: now + cd, err: String(r.err || "").slice(0, 80) };
+  await saveProvider(env, p).catch(() => {});
+}
+
+async function runOne(env, c, messages, opts, signal) {
+  const t0 = Date.now();
+  const role = opts.role || "main";
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 35000);
+  const onAbort = () => ctl.abort();
+  signal.addEventListener("abort", onAbort);
+  try {
+    const key = await decryptSecret(env, c.p.keyEnc);
+    const res = await fetch(c.p.base + "/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: c.id, messages, temperature: opts.temperature ?? 0.7, max_tokens: opts.max_tokens ?? 1500 }),
+      signal: ctl.signal
+    });
+    const text = await res.text();
+    const j = safeJson(text, null);
+    const content = j?.choices?.[0]?.message?.content;
+    if (res.ok && typeof content === "string" && content.trim()) {
+      const u = j.usage || {};
+      recordUsage(c.key, role, "ok", Date.now() - t0, u.prompt_tokens ?? Math.round(JSON.stringify(messages).length / 3), u.completion_tokens ?? Math.round(content.length / 3));
+      return { ok: true, text: content, ms: Date.now() - t0 };
+    }
+    recordUsage(c.key, role, "fail", Date.now() - t0, 0, 0);
+    return { ok: false, status: res.status, err: `HTTP ${res.status}${res.ok ? " (پاسخ خالی)" : ": " + text.slice(0, 120)}` };
+  } catch (e) {
+    const aborted = signal.aborted;
+    recordUsage(c.key, role, aborted ? "abort" : "fail", Date.now() - t0, 0, 0);
+    return { ok: false, status: 0, err: aborted ? "لغو" : e.name === "AbortError" ? "timeout" : "network: " + e.message };
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+// ---------- ثبت مصرف (در حافظه جمع می‌شود و آخر هر نوبت یکجا در دیتابیس نوشته می‌شود) ----------
+const usageBuf = new Map();
+function recordUsage(model, role, outcome, ms, ptok, ctok) {
+  const k = `${model}|${role}`;
+  const u = usageBuf.get(k) || { model, role, reqs: 0, ok: 0, fail: 0, ptok: 0, ctok: 0, ms: 0 };
+  u.reqs++;
+  if (outcome === "ok") u.ok++; else if (outcome === "fail") u.fail++;
+  u.ptok += ptok || 0; u.ctok += ctok || 0; u.ms += ms || 0;
+  usageBuf.set(k, u);
+}
+async function flushUsage(env) {
+  if (!usageBuf.size) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const rows = [...usageBuf.values()];
+  usageBuf.clear();
+  await env.DB.batch(rows.map((u) => env.DB.prepare(
+    "INSERT INTO usage (day, model, role, reqs, ok, fail, ptok, ctok, ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(day, model, role) DO UPDATE SET reqs = reqs + excluded.reqs, ok = ok + excluded.ok, fail = fail + excluded.fail, ptok = ptok + excluded.ptok, ctok = ctok + excluded.ctok, ms = ms + excluded.ms"
+  ).bind(day, u.model, u.role, u.reqs, u.ok, u.fail, u.ptok, u.ctok, u.ms))).catch((e) => console.error("usage flush", e));
+}
+
+// هم‌زمان چند مدل را صدا می‌زند؛ جواب اولین موفق برمی‌گردد و بقیه لغو می‌شوند
+function raceBatch(env, batch, messages, opts) {
+  return new Promise((resolve) => {
+    const failures = [];
+    let pending = batch.length, done = false;
+    const ctls = batch.map(() => new AbortController());
+    batch.forEach((c, i) => {
+      runOne(env, c, messages, opts, ctls[i].signal).then(async (r) => {
+        if (done) return;
+        if (r.ok) {
+          done = true;
+          ctls.forEach((x, j) => { if (j !== i) x.abort(); });
+          await markOk(env, c, r.ms);
+          resolve({ ok: true, text: r.text, cand: c, failures });
+        } else {
+          failures.push({ key: c.key, err: r.err });
+          await markFail(env, c, r);
+          if (--pending === 0 && !done) resolve({ ok: false, failures });
+        }
+      });
+    });
+  });
+}
+
+async function callRouted(env, messages, opts, rt) {
+  const needVision = messages.some((m) => Array.isArray(m.content) && m.content.some((x) => x.type === "image_url"));
+  const cands = buildCandidates(rt, needVision);
+  if (!cands.length) return { error: "هیچ مدل رایگانی در روتر نیست (/models را ببین)" };
+  const msgs = needVision && !cands.some((c) => c.vision) ? stripImages(messages) : messages;
+
+  const attempted = new Set(), failures = [], t0 = Date.now();
+  let first = true;
+  while (Date.now() - t0 < 50000 && attempted.size < 8) {
+    const batch = pickBatch(cands, attempted, first && rt.cfg.mode === "pin" ? 1 : rt.cfg.race);
+    if (!batch.length) break;
+    first = false;
+    batch.forEach((c) => attempted.add(c.key));
+    const r = await raceBatch(env, batch, msgs, opts);
+    failures.push(...r.failures);
+    if (r.ok) {
+      if (opts.trace) opts.trace.model = r.cand.key;
+      if (failures.length) {
+        await setSetting(env, "last_model_event", JSON.stringify({ ts: Date.now(), used: r.cand.key, failed: failures.slice(0, 4) })).catch(() => {});
+      }
+      return { text: r.text };
+    }
+  }
+  return { error: `روتر: ${attempted.size} مدل امتحان شد و جواب نگرفت. ${failures.slice(-3).map((f) => `${f.key}: ${f.err}`).join(" | ")}` };
+}
+
+// تماس با مدل: روتر (اگر کلیدی اضافه شده و حالت خودکار/ثابت است) وگرنه متغیرهای محیطی
+async function visionAvailable(env) {
+  if (env.AI_VISION) return true;
+  try { const rt = await loadRouter(env); return !!rt.cfg.roles.vision; } catch { return false; }
+}
+
+async function callAI(env, messages, opts = {}) {
+  let rt = null;
+  try { rt = await loadRouter(env); } catch { rt = null; }
+  // مدل بینا «چشم» مدل اصلی است: تصویر به توضیح متنی تبدیل می‌شود و مدل کدنویس همان متن را می‌بیند
+  if (rt && rt.cfg.roles.vision && hasImages(messages)) messages = await visionProxy(env, rt, messages, opts);
+  if (!rt || rt.cfg.mode === "env") return callAILegacy(env, messages, opts);
+
+  const r = await callRouted(env, messages, opts, rt);
+  if (r.text) return r.text;
+  if (env.AI_API_URL && env.AI_API_KEY && env.AI_MODEL) {   // آخرین پناه
+    const legacy = await callAILegacy(env, messages, opts);
+    if (!isAIError(legacy)) { if (opts.trace) opts.trace.model = "env:" + env.AI_MODEL; return legacy; }
+    return `${AI_ERR} ${r.error} | env: ${String(legacy).slice(AI_ERR.length + 1, AI_ERR.length + 150)}`;
+  }
+  return `${AI_ERR} ${r.error}`;
+}
+
+async function refreshProvider(env, p) {
+  const key = await decryptSecret(env, p.keyEnc);
+  const d = await discoverModels(p.base, key, p.kind);
+  if (d.error) return d;
+  const ids = new Set(d.catalog.map((e) => e.i));
+  const state = Object.fromEntries(Object.entries(p.state).filter(([id]) => ids.has(id)));
+  await env.DB.prepare("UPDATE providers SET catalog = ?, state = ?, ts = ? WHERE name = ?").bind(JSON.stringify(d.catalog), JSON.stringify(state), Date.now(), p.name).run();
+  p.catalog = d.catalog; p.state = state;
+  return { count: d.catalog.length, free: d.catalog.filter((e) => e.f).length };
+}
+
+async function refreshAllProviders(env) {
+  const rt = await loadRouter(env, true);
+  for (const p of rt.providers) await refreshProvider(env, p).catch((e) => console.error("refresh", p.name, e));
+  resetRouter();
+}
+
+// ---------- دستورها ----------
+
+async function cmdAddKey(env, chatId, arg, msgId) {
+  const del = async () => { if (msgId) await tg(env, "deleteMessage", { chat_id: chatId, message_id: msgId }).catch(() => {}); };
+  const parts = arg.split(/\s+/).filter(Boolean);
+  if (parts.length < 2) {
+    return "فرمت: /addkey نام کلید [آدرس_پایه]\n\nمثال‌ها:\n/addkey openrouter sk-or-...\n/addkey groq gsk_...\n/addkey gemini AIza...\n/addkey cerebras ...\n/addkey mistral ...\n/addkey tokenharbor ...\n\nسرویس دلخواه سازگار با OpenAI:\n/addkey mysite کلید https://api.mysite.com/v1\n\nبعد از ذخیره، پیام حاوی کلید را پاک می‌کنم.";
+  }
+  if (!env.VAULT_KEY) { await del(); return "اول باید یک Secret به نام VAULT_KEY بسازی (برای رمزنگاری کلیدها). پیام حاوی کلید را پاک کردم."; }
+  const name = parts[0].toLowerCase(), key = parts[1];
+  await del();                                   // کلید در چت می‌ماند؛ همین ابتدا پاک می‌کنیم
+  if (!/^[a-z0-9_-]{2,30}$/.test(name)) return "نام باید ۲ تا ۳۰ حرف انگلیسی/عدد/خط‌تیره باشد.";
+  const kind = PRESETS[name] ? name : "custom";
+  const base = String(parts[2] || (PRESETS[name] && PRESETS[name].base) || "").replace(/\/+$/, "");
+  if (!base) return "برای سرویس غیرآماده، آدرس پایه (…/v1) را هم بنویس: /addkey نام کلید https://…/v1";
+  if (!/^https:\/\//i.test(base)) return "فقط آدرس https پذیرفته می‌شود.";
+
+  const d = await discoverModels(base, key, kind);
+  if (d.error) return `❌ ${name}: ${d.error}\n(پیام حاوی کلید پاک شد.)`;
+
+  await env.DB.prepare(
+    "INSERT INTO providers (name, kind, base_url, key_enc, catalog, state, cooldown_until, ts) VALUES (?, ?, ?, ?, ?, '{}', 0, ?) " +
+    "ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, base_url = excluded.base_url, key_enc = excluded.key_enc, catalog = excluded.catalog, state = '{}', cooldown_until = 0, ts = excluded.ts"
+  ).bind(name, kind, base, await encryptSecret(env, key), JSON.stringify(d.catalog), Date.now()).run();
+  resetRouter();
+
+  const free = d.catalog.filter((e) => e.f).length;
+  let t = `✅ ${name} متصل شد: ${d.catalog.length} مدل چت، ${free} رایگان.\nپیام حاوی کلید را پاک کردم.\n`;
+  if (PRESETS[name] && PRESETS[name].tier) t += "ℹ️ همه‌ی مدل‌های این سرویس «رایگان‌با‌سقف» حساب شده‌اند (پلن رایگان سقف درخواست/توکن دارد).\n";
+  if (name === "openrouter") t += "ℹ️ مدل‌های رایگان OpenRouter معمولاً سقف روزانه‌ی کمی دارند و ممکن است گفتگوها ثبت شود.\n";
+  const mode = (await getSetting(env, "model_mode")) || "env";
+  if (mode === "env") {
+    await setSetting(env, "model_mode", "auto");
+    resetRouter();
+    t += "\n🚦 حالت خودکار روشن شد: چند مدل رایگان هم‌زمان صدا زده می‌شود و جواب اولین موفق می‌آید. (/model env برای برگشت به متغیرهای محیطی)";
+  }
+  return {
+    text: t + "\n\nبرای انتخاب مدل از دکمه‌ها استفاده کن 👇",
+    markup: { inline_keyboard: [[{ text: "📌 انتخاب مدل", callback_data: "m:pm" }, { text: "🧩 تیم مدل‌ها", callback_data: "m:team" }], [{ text: "⚙️ پنل مدل‌ها", callback_data: "m:menu" }]] }
+  };
+}
+
+async function cmdKeys(env) {
+  const rt = await loadRouter(env, true);
+  if (!rt.providers.length) return "هنوز کلیدی اضافه نشده. /addkey را ببین.";
+  const now = Date.now();
+  return rt.providers.map((p) => {
+    const list = entryList(p);
+    const cool = list.filter((x) => x.cd > now).length;
+    return `• ${p.name}: ${list.length} مدل، ${list.filter((x) => x.free).length} رایگان${cool ? `، ${cool} در استراحت ⏸` : ""}${p.cd > now ? " — ⚠️ کلید مشکل دارد (۴۰۱/۴۰۳)" : ""}`;
+  }).join("\n") + "\n\n/removekey نام برای حذف | /refreshmodels برای به‌روزرسانی فهرست";
+}
+
+async function cmdRemoveKey(env, arg) {
+  const name = arg.trim().toLowerCase();
+  if (!name) return "نام سرویس را بنویس: /removekey openrouter";
+  await env.DB.prepare("DELETE FROM providers WHERE name = ?").bind(name).run();
+  resetRouter();
+  const rt = await loadRouter(env, true);
+  if (!rt.providers.length) await setSetting(env, "model_mode", "env");
+  for (const r of ["vision", "image", "stt", "reviewer"]) {
+    const v = await getSetting(env, "role_" + r);
+    if (v && v.startsWith(name + "/")) await setSetting(env, "role_" + r, "");
+  }
+  const pin = await getSetting(env, "model_pin");
+  if (pin && pin.startsWith(name + "/")) { await setSetting(env, "model_pin", ""); if ((await getSetting(env, "model_mode")) === "pin") await setSetting(env, "model_mode", "auto"); }
+  resetRouter();
+  return `کلید «${name}» حذف شد.` + (rt.providers.length ? "" : " دیگر سرویسی نیست؛ به متغیرهای محیطی برگشتم.");
+}
+
+async function cmdRefresh(env, arg) {
+  const rt = await loadRouter(env, true);
+  const list = arg.trim() ? rt.providers.filter((p) => p.name === arg.trim().toLowerCase()) : rt.providers;
+  if (!list.length) return "سرویسی پیدا نشد.";
+  const lines = [];
+  for (const p of list) {
+    const r = await refreshProvider(env, p).catch((e) => ({ error: e.message }));
+    lines.push(r.error ? `❌ ${p.name}: ${r.error}` : `✅ ${p.name}: ${r.count} مدل، ${r.free} رایگان`);
+  }
+  resetRouter();
+  return lines.join("\n");
+}
+
+async function cmdModels(env, arg) {
+  const rt = await loadRouter(env, true);
+  if (!rt.providers.length) return "هنوز کلیدی اضافه نشده. مثال:\n/addkey openrouter کلید_تو\n/addkey groq کلید_تو\n/addkey gemini کلید_تو";
+  let all = false, page = 1, filter = "";
+  for (const w of arg.split(/\s+/).filter(Boolean)) {
+    if (w.toLowerCase() === "all") all = true;
+    else if (/^\d+$/.test(w)) page = parseInt(w, 10);
+    else filter = (filter + " " + w).trim().toLowerCase();
+  }
+  await setSetting(env, "models_filter", filter);   // فیلتر برای صفحه‌بندی با دکمه‌ها نگه داشته می‌شود
+  await setSetting(env, "pick_role", "");
+  return await renderModelList(env, 0, page, all);
+}
+
+async function cmdModel(env, chatId, arg) {
+  const [sub, ...rest] = arg.trim().split(/\s+/);
+  const rarg = rest.join(" ").trim();
+  const rt = await loadRouter(env, true);
+  const has = rt.providers.length > 0;
+
+  switch ((sub || "").toLowerCase()) {
+    case "auto":
+      if (!has) return "اول با /addkey یک سرویس اضافه کن.";
+      await setSetting(env, "model_mode", "auto"); resetRouter();
+      return await renderModelPanel(env, "🚦 حالت خودکار فعال شد.");
+    case "env":
+      await setSetting(env, "model_mode", "env"); resetRouter();
+      return await renderModelPanel(env, "⚙️ به مدل متغیرهای محیطی (AI_*) برگشتم.");
+    case "race": {
+      const n = parseInt(rarg, 10);
+      if (!(n >= 1 && n <= 4)) return "عددی بین ۱ و ۴ بنویس. مثال: /model race 2";
+      await setSetting(env, "model_race", String(n)); resetRouter();
+      return await renderModelPanel(env, `⚡ هم‌زمانی روی ${n} مدل تنظیم شد.`);
+    }
+    case "use": {
+      if (!has) return "اول با /addkey یک سرویس اضافه کن.";
+      if (!rarg) return "بهتر است از دکمه‌ها استفاده کنی: /model\nیا: /model use 3  |  /model use openrouter/deepseek/deepseek-chat-v3:free";
+      const everything = rt.providers.flatMap((p) => entryList(p));
+      let pick = null;
+      if (/^\d+$/.test(rarg)) {
+        const k = safeJson(await getSetting(env, "last_models_list"), [])[parseInt(rarg, 10) - 1];
+        if (!k) return "شماره‌ی نامعتبر؛ اول /models را بزن.";
+        pick = everything.find((x) => x.key === k);
+      } else {
+        pick = everything.find((x) => x.key === rarg);
+        if (!pick) {
+          const m = everything.filter((x) => x.key.toLowerCase().includes(rarg.toLowerCase()));
+          if (m.length === 1) pick = m[0];
+          else if (m.length > 1) return `چند مدل با «${rarg}» پیدا شد؛ دقیق‌تر بنویس یا /models ${rarg} را بزن:\n` + m.slice(0, 8).map((x) => "• " + x.key).join("\n");
+        }
+      }
+      if (!pick) return "چنین مدلی پیدا نشد. /models را ببین.";
+      return await renderModelPanel(env, await pinModel(env, pick));
+    }
+    case "test":
+      return await modelTestText(env);
+    case "": {
+      if (!has) return await legacyModelReport(env, "") + "\n\n💡 بدون متغیر هم می‌شود: /addkey openrouter کلید (یا groq، gemini، ...) تا مدل‌های رایگان خودکار کشف شوند.";
+      return await renderModelPanel(env);
+    }
+    default:
+      return "دستورها: /model (پنل دکمه‌ای)، /models (انتخاب مدل)، /model auto، /model use N، /model race N، /model env، /model test";
+  }
+}
+
+// ---------- رابط دکمه‌ای مدل‌ها ----------
+
+async function sendView(env, chatId, r) {
+  return typeof r === "string" ? send(env, chatId, r) : send(env, chatId, r.text, r.markup);
+}
+
+async function editText(env, chatId, messageId, text, markup) {
+  await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: String(text).slice(0, 4000), ...(markup ? { reply_markup: markup } : {}) }).catch(() => {});
+}
+
+async function pinModel(env, pick) {
+  await setSetting(env, "model_pin", pick.key);
+  await setSetting(env, "model_mode", "pin");
+  resetRouter();
+  return `📌 مدل ثابت شد: ${pick.key}${pick.free ? "" : " (💲 پولی!)"}\nاگر خطا بدهد یا سهمیه‌اش تمام شود، خودکار مدل رایگان دیگری جواب می‌دهد.`;
+}
+
+async function modelTestText(env) {
+  const rt = await loadRouter(env, true);
+  const out = [];
+  if (rt.providers.length) {
+    const cands = pickBatch(buildCandidates(rt, false), new Set(), 6);
+    const res = await Promise.all(cands.map(async (c) => {
+      const r = await runOne(env, c, [{ role: "user", content: "فقط کلمه‌ی OK را بنویس." }], { max_tokens: 300, temperature: 0 }, new AbortController().signal);
+      if (r.ok) await markOk(env, c, r.ms); else await markFail(env, c, r);
+      return r.ok ? `✅ ${c.key} (${(r.ms / 1000).toFixed(1)} ثانیه)` : `❌ ${c.key} — ${r.err}`;
+    }));
+    out.push("🔬 تست زنده‌ی بهترین مدل‌های رایگان:\n" + res.join("\n"));
+  }
+  if (env.AI_API_URL && env.AI_API_KEY) out.push(await legacyModelReport(env, "test"));
+  return out.join("\n\n") || "مدلی برای تست نیست.";
+}
+
+function modelStatusText(rt, ev, now) {
+  let t = rt.cfg.mode === "auto" ? `🚦 حالت: خودکار — هم‌زمانی ${rt.cfg.race} مدل` : rt.cfg.mode === "pin" ? `📌 حالت: مدل ثابت ${rt.cfg.pin} (با پشتیبانی خودکار)` : "⚙️ حالت: متغیرهای محیطی (AI_*)";
+  t += "\n\n🔌 سرویس‌ها:\n" + rt.providers.map((p) => {
+    const l = entryList(p), cool = l.filter((x) => x.cd > now).length;
+    return `• ${p.name}: ${l.filter((x) => x.free).length} رایگان${cool ? `، ${cool} در استراحت ⏸` : ""}${p.cd > now ? " ⚠️ کلید مشکل دارد" : ""}`;
+  }).join("\n");
+  const top = buildCandidates(rt, false).slice(0, 5);
+  if (top.length) t += "\n\n🏆 اولویت فعلی:\n" + top.map((x, i) => `${i + 1}. ${x.key}${x.ms ? ` (${(x.ms / 1000).toFixed(1)}s)` : ""}`).join("\n");
+  const R = rt.cfg.roles, em = { vision: "👁", image: "🎨", stt: "🎤", reviewer: "🔍" };
+  const team = Object.keys(em).filter((k) => R[k]).map((k) => `${em[k]} ${R[k]}`);
+  if (team.length) t += "\n\n🧩 تیم:\n" + team.join("\n");
+  if (ev) t += `\n\n↩️ آخرین جابه‌جایی (${Math.round((now - ev.ts) / 60000)} دقیقه پیش): ${ev.used} جواب داد چون ${ev.failed.map((f) => f.key + " (" + f.err + ")").join("، ")}`;
+  return t;
+}
+
+async function renderModelPanel(env, note = "") {
+  const rt = await loadRouter(env, true);
+  if (!rt.providers.length) return "هنوز کلیدی اضافه نشده. /addkey را ببین.";
+  const now = Date.now();
+  const ev = safeJson(await getSetting(env, "last_model_event"), null);
+  const who = (await getSetting(env, "show_model")) === "1";
+  const mark = (on, label) => (on ? "✅ " : "") + label;
+  const cb = (text, data) => ({ text, callback_data: data });
+  return {
+    text: (note ? note + "\n\n" : "") + modelStatusText(rt, ev, now),
+    markup: {
+      inline_keyboard: [
+        [cb(mark(rt.cfg.mode === "auto", "🚦 خودکار"), "m:auto"), cb(mark(rt.cfg.mode === "pin", "📌 انتخاب مدل"), "m:pm")],
+        [cb("🧩 تیم مدل‌ها (بینا، تصویرساز، شنوا، داور)", "m:team")],
+        [cb("⚡ هم‌زمانی:", "m:x"), ...[1, 2, 3, 4].map((n) => cb(mark(rt.cfg.race === n, String(n)), `m:race:${n}`))],
+        [cb("🔬 تست زنده", "m:test"), cb("🔄 به‌روزرسانی فهرست", "m:refresh")],
+        [cb(mark(rt.cfg.mode === "env", "⚙️ متغیرهای محیطی"), "m:env"), cb(who ? "🤖 نام مدل: روشن" : "🤖 نام مدل: خاموش", "m:who")]
+      ]
+    }
+  };
+}
+
+const PAGE_SIZE = 8;
+const shortKey = (k) => (k.length > 44 ? k.slice(0, 22) + "…" + k.slice(-21) : k);
+
+async function renderModelList(env, provIdx = 0, page = 1, all = false) {
+  const rt = await loadRouter(env, true);
+  const filter = (await getSetting(env, "models_filter")) || "";
+  const now = Date.now();
+  const pf = provIdx > 0 ? rt.providers[provIdx - 1] : null;
+  const role = (await getSetting(env, "pick_role")) || "";
+  const wantType = role === "image" ? "g" : role === "stt" ? "s" : "c";
+  let source = (pf ? entryList(pf) : rt.providers.flatMap((p) => entryList(p))).filter((x) => x.type === wantType && (role !== "vision" || x.vision));
+  if (role === "image" && !pf && (await getCredential(env, browseService(env)))) source = [CF_PSEUDO, ...source];
+  const list = source
+    .filter((x) => (all || x.free) && (!filter || x.key.toLowerCase().includes(filter)))
+    .sort((a, b) => b.score - a.score);
+  const cb = (text, data) => ({ text, callback_data: data });
+  const bar = [];
+  const flag = all ? 1 : 0;
+
+  if (!list.length) {
+    return {
+      text: `مدلی پیدا نشد${filter ? ` (فیلتر: «${filter}»)` : ""}.`,
+      markup: { inline_keyboard: [filter ? [cb("❌ حذف فیلتر", `m:f:${provIdx}:${flag}`)] : [], [cb(role ? "🔙 تیم" : "🔙 پنل", role ? "m:team" : "m:menu")]].filter((r) => r.length) }
+    };
+  }
+  const pages = Math.ceil(list.length / PAGE_SIZE);
+  page = Math.min(Math.max(1, page), pages);
+  await setSetting(env, "last_models_list", JSON.stringify(list.map((x) => x.key)));
+  const start = (page - 1) * PAGE_SIZE;
+  const pinned = role ? rt.cfg.roles[role] || "" : rt.cfg.mode === "pin" ? rt.cfg.pin : "";
+  const TITLES = { vision: "👁 مدل «بینا» (چشم مدل اصلی)", image: "🎨 مدل «تصویرساز»", stt: "🎤 مدل «شنوا» (ویس به متن)", reviewer: "🔍 مدل «داور» (نظر دوم برای کد)" };
+  const title = TITLES[role] || "📌 یک مدل را انتخاب کن";
+
+  const rows = list.slice(start, start + PAGE_SIZE).map((x, i) => [
+    cb(`${x.key === pinned ? "✅ " : ""}${x.cd > now ? "⏸ " : ""}${x.vision ? "👁 " : ""}${x.free ? "" : "💲 "}${shortKey(x.key)}`, `m:u:${start + i + 1}`)
+  ]);
+  if (pages > 1) {
+    rows.push([
+      cb(page > 1 ? "◀ قبلی" : "·", page > 1 ? `m:l:${provIdx}:${page - 1}:${flag}` : "m:x"),
+      cb(`${page}/${pages}`, "m:x"),
+      cb(page < pages ? "بعدی ▶" : "·", page < pages ? `m:l:${provIdx}:${page + 1}:${flag}` : "m:x")
+    ]);
+  }
+  if (rt.providers.length > 1) {
+    rows.push([cb((provIdx === 0 ? "✅ " : "") + "همه", `m:l:0:1:${flag}`),
+      ...rt.providers.map((p, i) => cb((provIdx === i + 1 ? "✅ " : "") + p.name, `m:l:${i + 1}:1:${flag}`))]);
+  }
+  rows.push([cb(all ? "🆓 فقط رایگان‌ها" : "📋 همه‌ی مدل‌ها (با پولی)", `m:l:${provIdx}:1:${all ? 0 : 1}`), ...(filter ? [cb("❌ حذف فیلتر", `m:f:${provIdx}:${flag}`)] : [])]);
+  rows.push([cb(role ? "🔙 تیم مدل‌ها" : "🔙 پنل مدل‌ها", role ? "m:team" : "m:menu")]);
+
+  return {
+    text: `${title} — ${list.length} مدل${all ? "" : " رایگان"}${pf ? ` از ${pf.name}` : ""}${filter ? ` (فیلتر «${filter}»)` : ""}\n` +
+      "مرتب‌شده بر اساس کیفیت تقریبی (حدسی از روی نام).\n👁 تصویر می‌فهمد | ⏸ موقتاً در استراحت | 💲 پولی | ✅ انتخاب فعلی\n\n" +
+      (role ? "با زدن یک مدل، به همین نقش در تیم اضافه می‌شود." : "اگر مدل انتخابی خطا بدهد، خودکار مدل رایگان دیگری جواب می‌دهد."),
+    markup: { inline_keyboard: rows }
+  };
+}
+
+async function handleModelCallback(env, cq) {
+  const chatId = String(cq.message.chat.id), messageId = cq.message.message_id;
+  const [, act, a, b, c] = String(cq.data).split(":");
+  const toast = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: text || "" }).catch(() => {});
+  const back = { inline_keyboard: [[{ text: "🔙 پنل مدل‌ها", callback_data: "m:menu" }]] };
+  let view;
+  try {
+    switch (act) {
+      case "x": await toast(); return;
+      case "menu": await setSetting(env, "pick_role", ""); await toast(); view = await renderModelPanel(env); break;
+      case "pm": await setSetting(env, "pick_role", ""); await toast(); view = await renderModelList(env, 0, 1, false); break;
+      case "team": await setSetting(env, "pick_role", ""); await toast(); view = await renderTeamPanel(env); break;
+      case "pr": {
+        if (!ROLES[a]) { await toast("نامعتبر"); return; }
+        await setSetting(env, "pick_role", a); await toast(`${ROLES[a].emoji} ${ROLES[a].label}`);
+        view = await renderModelList(env, 0, 1, false); break;
+      }
+      case "rc": {
+        if (!ROLES[a]) { await toast("نامعتبر"); return; }
+        await setSetting(env, "role_" + a, ""); resetRouter(); await toast("نقش خالی شد");
+        view = await renderTeamPanel(env, `${ROLES[a].emoji} نقش «${ROLES[a].label}» خالی شد.`); break;
+      }
+      case "auto": {
+        const rt = await loadRouter(env, true);
+        if (!rt.providers.length) { await toast("اول با /addkey یک سرویس اضافه کن."); return; }
+        await setSetting(env, "model_mode", "auto"); resetRouter();
+        await toast("🚦 حالت خودکار"); view = await renderModelPanel(env, "🚦 حالت خودکار فعال شد."); break;
+      }
+      case "env":
+        await setSetting(env, "model_mode", "env"); resetRouter();
+        await toast("⚙️ متغیرهای محیطی"); view = await renderModelPanel(env, "⚙️ به مدل متغیرهای محیطی (AI_*) برگشتم."); break;
+      case "race": {
+        const n = parseInt(a, 10);
+        if (!(n >= 1 && n <= 4)) { await toast("نامعتبر"); return; }
+        await setSetting(env, "model_race", String(n)); resetRouter();
+        await toast(`⚡ ${n} مدل هم‌زمان`); view = await renderModelPanel(env); break;
+      }
+      case "who": {
+        const on = (await getSetting(env, "show_model")) === "1";
+        await setSetting(env, "show_model", on ? "0" : "1");
+        await toast(on ? "نام مدل خاموش شد" : "نام مدل روشن شد"); view = await renderModelPanel(env); break;
+      }
+      case "refresh": {
+        await toast("🔄 در حال به‌روزرسانی...");
+        const lines = await cmdRefresh(env, ""); view = await renderModelPanel(env, lines); break;
+      }
+      case "test": {
+        await toast("🔬 در حال تست...");
+        view = { text: await modelTestText(env), markup: back }; break;
+      }
+      case "f":    // حذف فیلتر
+        await setSetting(env, "models_filter", ""); await toast("فیلتر حذف شد");
+        view = await renderModelList(env, parseInt(a, 10) || 0, 1, b === "1"); break;
+      case "l":
+        await toast(); view = await renderModelList(env, parseInt(a, 10) || 0, parseInt(b, 10) || 1, c === "1"); break;
+      case "u": {
+        const rt = await loadRouter(env, true);
+        const k = safeJson(await getSetting(env, "last_models_list"), [])[parseInt(a, 10) - 1];
+        const pick = k && (k === CF_PSEUDO.key ? CF_PSEUDO : rt.providers.flatMap((p) => entryList(p)).find((x) => x.key === k));
+        if (!pick) { await toast("فهرست قدیمی شده؛ دوباره باز کن."); return; }
+        const role = (await getSetting(env, "pick_role")) || "";
+        if (role && ROLES[role]) {
+          await setSetting(env, "role_" + role, pick.key); await setSetting(env, "pick_role", ""); resetRouter();
+          await toast("✅ ثبت شد"); view = await renderTeamPanel(env, `${ROLES[role].emoji} ${ROLES[role].label}: ${pick.key}`); break;
+        }
+        const note = await pinModel(env, pick);
+        await toast("📌 انتخاب شد"); view = await renderModelPanel(env, note); break;
+      }
+      default: await toast("نامعتبر"); return;
+    }
+  } catch (e) {
+    await toast("خطا: " + String(e.message).slice(0, 100)); return;
+  }
+  if (typeof view === "string") view = { text: view };
+  await editText(env, chatId, messageId, view.text, view.markup);
+}
+
+
+// ==================== تیم مدل‌ها: مدل بینا به‌عنوان چشم مدل اصلی ====================
+
+const hasImages = (messages) => messages.some((m) => Array.isArray(m.content) && m.content.some((x) => x.type === "image_url"));
+const visionCache = new Map();   // توضیح تصویر (برای اینکه در هر دور حلقه‌ی ابزار دوباره پرسیده نشود)
+const imgHash = (url) => `${url.length}:${url.slice(60, 100)}:${url.slice(-40)}`;
+
+function findEntry(rt, key) {
+  for (const p of rt.providers) for (const e of entryList(p)) if (e.key === key) return e;
+  return null;
+}
+
+async function describeImage(env, rt, entry, text, url) {
+  const prompt = "تو «چشم» یک دستیار برنامه‌نویس هستی. این تصویر را برای کسی که نمی‌تواند آن را ببیند دقیق توصیف کن:\n" +
+    "۱) محتوای کلی و نوع تصویر (اسکرین‌شات وب/اپ/ترمینال/خطا/نمودار/عکس/سند)\n" +
+    "۲) تمام متن‌های قابل‌خواندن را عیناً بنویس (OCR)، شامل پیام‌های خطا، کد، دکمه‌ها و عنوان‌ها\n" +
+    "۳) اگر رابط کاربری است: چیدمان، عناصر مهم، رنگ‌ها و مشکل‌های ظاهری\n" +
+    "فقط آنچه می‌بینی را بگو، بدون حدس. " + (text ? `\nزمینه (پیام کاربر یا ابزار): ${String(text).slice(0, 500)}` : "");
+  const msgs = [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url } }] }];
+  const r = await runOne(env, entry, msgs, { max_tokens: 1500, temperature: 0.1, role: "vision" }, new AbortController().signal);
+  if (r.ok) await markOk(env, entry, r.ms); else await markFail(env, entry, r);
+  return r;
+}
+
+async function visionProxy(env, rt, messages, opts) {
+  const primary = findEntry(rt, rt.cfg.roles.vision);
+  const fallbacks = buildCandidates(rt, true).filter((x) => x.vision && x.key !== (primary && primary.key)).slice(0, 2);
+  const tries = [primary, ...fallbacks].filter(Boolean);
+  const out = [];
+  for (const m of messages) {
+    if (!Array.isArray(m.content) || !m.content.some((x) => x.type === "image_url")) { out.push(m); continue; }
+    const texts = m.content.filter((x) => x.type === "text").map((x) => x.text).join("\n");
+    const parts = [];
+    for (const part of m.content) {
+      if (part.type !== "image_url") continue;
+      const url = part.image_url.url, h = imgHash(url);
+      let desc = visionCache.get(h);
+      if (!desc || Date.now() - desc.ts > 600000) {
+        desc = null;
+        for (const e of tries) {
+          const r = await describeImage(env, rt, e, texts, url);
+          if (r.ok) { desc = { text: r.text.trim(), by: e.key, ts: Date.now() }; break; }
+        }
+        if (desc) { visionCache.set(h, desc); if (visionCache.size > 20) visionCache.delete(visionCache.keys().next().value); }
+      }
+      if (desc) {
+        parts.push(`[توضیح تصویر (توسط مدل بینا ${desc.by}):\n${desc.text}\n]`);
+        if (opts.trace) { (opts.trace.visionNotes = opts.trace.visionNotes || []).push(desc.text); opts.trace.vision = desc.by; }
+      } else {
+        parts.push("[تصویر حذف شد: مدل بینا در دسترس نبود یا جواب نداد]");
+      }
+    }
+    out.push({ ...m, content: (texts + "\n" + parts.join("\n")).trim() });
+  }
+  return out;
+}
+
+
+// ==================== تیم مدل‌ها: ساخت تصویر، داور، شنوا، گزارش مصرف ====================
+
+const CF_IMAGE_KEY = "cf/@cf/black-forest-labs/flux-1-schnell";
+
+function b64ToBytes(b64) {
+  if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
+  const bin = atob(b64), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function cloudflareContext(env) {
+  const cred = await getCredential(env, browseService(env));
+  if (!cred) return { error: `سرویس «${browseService(env)}» متصل نیست (/connect cloudflare ... با دسترسی Workers AI).` };
+  const base = new URL(cred.base_url);
+  if (base.hostname !== "api.cloudflare.com") return { error: "این ابزار فقط با کلودفلر کار می‌کند." };
+  const d = { cred, base: base.origin + base.pathname.replace(/\/$/, "") };
+  const acc = await browseAccountId(env, d);
+  if (!acc) return { error: "شناسه‌ی حساب کلودفلر پیدا نشد (CF_ACCOUNT_ID را تنظیم کن)." };
+  return { d, acc };
+}
+
+async function toolGenerateImage(env, chatId, t) {
+  const prompt = String(t.prompt || "").trim().slice(0, 2000);
+  if (!prompt) return "prompt خالی بود.";
+  const rt = await loadRouter(env);
+  let role = rt.cfg.roles.image;
+  if (!role && (await getCredential(env, browseService(env)))) role = CF_IMAGE_KEY;
+  if (!role) return "مدل تصویرساز تعیین نشده. به کاربر بگو: در /model ← 🧩 تیم مدل‌ها یک مدل «تصویرساز» انتخاب کند (یا cloudflare را /connect کند تا FLUX رایگان کار کند).";
+
+  const t0 = Date.now();
+  let bytes = null;
+  if (role.startsWith("cf/")) {
+    const c = await cloudflareContext(env);
+    if (c.error) return c.error;
+    const res = await cfRaw(env, c.d, `/accounts/${c.acc}/ai/run/${role.slice(3)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: prompt.slice(0, 2048), steps: 4 }) });
+    await audit(env, "image", "GENERATE", role, res.status, false).catch(() => {});
+    const ct = res.headers.get("content-type") || "";
+    if (!res.ok) {
+      recordUsage(role, "image", "fail", Date.now() - t0, 0, 0);
+      const txt = await res.text();
+      if (res.status === 401 || res.status === 403) return "توکن کلودفلر دسترسی Workers AI ندارد (Workers AI: Read/Edit را اضافه کن).";
+      if (res.status === 429) return "سهمیه‌ی روزانه‌ی رایگان Workers AI تمام شد؛ بعداً دوباره امتحان کن.";
+      return `ساخت تصویر ناموفق (HTTP ${res.status}): ${txt.slice(0, 200)}`;
+    }
+    if (ct.startsWith("image/")) bytes = new Uint8Array(await res.arrayBuffer());
+    else {
+      const j = safeJson(await res.text(), null);
+      const b64 = (j && j.result && j.result.image) || (j && j.image);
+      if (!b64) { recordUsage(role, "image", "fail", Date.now() - t0, 0, 0); return "پاسخ Workers AI تصویری نداشت."; }
+      bytes = b64ToBytes(b64);
+    }
+  } else {
+    const e = findEntry(rt, role);
+    if (!e) return "مدل تصویرساز انتخاب‌شده دیگر در فهرست نیست؛ دوباره در تیم مدل‌ها انتخاب کن.";
+    const key = await decryptSecret(env, e.p.keyEnc);
+    const size = /^\d{3,4}x\d{3,4}$/.test(String(t.size || "")) ? t.size : "1024x1024";
+    const res = await fetch(e.p.base + "/images/generations", {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: e.id, prompt, n: 1, size, response_format: "b64_json" }), signal: AbortSignal.timeout(90000)
+    });
+    const txt = await res.text();
+    const j = safeJson(txt, null);
+    await audit(env, "image", "GENERATE", e.key, res.status, false).catch(() => {});
+    const item = j && j.data && j.data[0];
+    if (!res.ok || !item) { recordUsage(e.key, "image", "fail", Date.now() - t0, 0, 0); return `ساخت تصویر ناموفق (HTTP ${res.status}): ${txt.slice(0, 200)}`; }
+    if (item.b64_json) bytes = b64ToBytes(item.b64_json);
+    else if (item.url) { const r2 = await fetch(item.url); bytes = new Uint8Array(await r2.arrayBuffer()); }
+    else return "پاسخ سرویس تصویری نداشت.";
+    role = e.key;
+  }
+  recordUsage(role, "image", "ok", Date.now() - t0, Math.round(prompt.length / 3), 0);
+  const sentOk = (await sendPhoto(env, chatId, "image.jpg", bytes, prompt.slice(0, 200)).catch(() => false)) ||
+    (await sendDocument(env, chatId, "image.jpg", bytes, prompt.slice(0, 200)).catch(() => false));
+  return sentOk ? `تصویر با ${role} ساخته و برای کاربر ارسال شد. یک توضیح کوتاه بده.` : "تصویر ساخته شد ولی ارسال به تلگرام ناموفق بود.";
+}
+
+async function toolConsult(env, t) {
+  const rt = await loadRouter(env);
+  const key = rt.cfg.roles.reviewer;
+  if (!key) return "داور تعیین نشده (در /model ← 🧩 تیم مدل‌ها).";
+  const e = findEntry(rt, key);
+  if (!e) return "مدل داور دیگر در فهرست نیست؛ دوباره انتخاب کن.";
+  const prompt = String(t.prompt || "").slice(0, 8000);
+  if (!prompt.trim()) return "prompt خالی بود.";
+  const msgs = [
+    { role: "system", content: "تو یک مهندس نرم‌افزار ارشد و داور فنی هستی. کد/طرح/پاسخ زیر را از دید یک متخصص بازبینی کن: خطاها، باگ‌های پنهان، ایرادهای امنیتی، موارد جاافتاده و ساده‌سازی‌ها. کوتاه، دقیق و عملی بنویس؛ اگر ایرادی نیست همین را بگو. به زبان کاربر پاسخ بده." },
+    { role: "user", content: prompt }
+  ];
+  const r = await runOne(env, e, msgs, { max_tokens: 1500, temperature: 0.2, role: "reviewer" }, new AbortController().signal);
+  if (r.ok) { await markOk(env, e, r.ms); return `نظر داور (${e.key}):\n${r.text}`; }
+  await markFail(env, e, r);
+  return `داور جواب نداد (${r.err}). خودت تصمیم بگیر.`;
+}
+
+function pickSttEntry(rt) {
+  if (rt.cfg.roles.stt) return findEntry(rt, rt.cfg.roles.stt);
+  return rt.providers.flatMap((p) => entryList(p)).filter((x) => x.type === "s")
+    .sort((a, b) => (/turbo/i.test(b.id) ? 1 : 0) - (/turbo/i.test(a.id) ? 1 : 0) || Number(b.free) - Number(a.free))[0] || null;
+}
+
+async function transcribeVoice(env, msg) {
+  let rt;
+  try { rt = await loadRouter(env); } catch { rt = null; }
+  const e = rt && pickSttEntry(rt);
+  if (!e) return { error: "برای فهمیدن ویس یک مدل «شنوا» لازم است: ابتدا /addkey groq کلید (Whisper)، بعد در /model ← 🧩 تیم مدل‌ها «شنوا» را انتخاب کن." };
+  const v = msg.voice || msg.audio || msg.video_note;
+  if ((v.file_size || 0) > 20000000) return { error: "ویس خیلی بزرگ است (حداکثر ۲۰ مگابایت)." };
+  const f = await telegramFileBytes(env, v.file_id);
+  if (f.error) return { error: f.error };
+
+  const form = new FormData();
+  form.append("file", new Blob([f.bytes], { type: v.mime_type || "audio/ogg" }), msg.voice ? "voice.ogg" : v.file_name || (msg.video_note ? "note.mp4" : "audio.mp3"));
+  form.append("model", e.id);
+  form.append("response_format", "json");
+  form.append("temperature", "0");
+  if (env.STT_LANGUAGE) form.append("language", env.STT_LANGUAGE);
+  const t0 = Date.now();
+  try {
+    const key = await decryptSecret(env, e.p.keyEnc);
+    const res = await fetch(e.p.base + "/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(60000) });
+    const txt = await res.text();
+    const j = safeJson(txt, null);
+    if (!res.ok || !j || typeof j.text !== "string") {
+      recordUsage(e.key, "stt", "fail", Date.now() - t0, 0, 0);
+      if (res.status === 401 || res.status === 403) return { error: "کلید سرویس شنوا نامعتبر است." };
+      if (res.status === 429) return { error: "سهمیه‌ی تبدیل ویس به متن موقتاً تمام شد؛ کمی بعد دوباره بفرست." };
+      return { error: `تبدیل ویس ناموفق بود (HTTP ${res.status}): ${txt.slice(0, 150)}` };
+    }
+    recordUsage(e.key, "stt", "ok", Date.now() - t0, 0, 0);
+    return { text: j.text.trim() };
+  } catch (err) {
+    recordUsage(e.key, "stt", "fail", Date.now() - t0, 0, 0);
+    return { error: "تبدیل ویس ناموفق بود: " + err.message };
+  }
+}
+
+async function usageReport(env, days) {
+  await flushUsage(env);
+  const since = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
+  const rows = (await env.DB.prepare(
+    "SELECT model, role, SUM(reqs) AS reqs, SUM(ok) AS ok, SUM(fail) AS fail, SUM(ptok) AS ptok, SUM(ctok) AS ctok, SUM(ms) AS ms FROM usage WHERE day >= ? GROUP BY model, role ORDER BY reqs DESC LIMIT 30"
+  ).bind(since).all()).results;
+  if (!rows.length) return `در ${days === 1 ? "امروز" : days + " روز اخیر"} مصرفی ثبت نشده.`;
+  const ROLE = { main: "🧠", vision: "👁", image: "🎨", stt: "🎤", reviewer: "🔍" };
+  const tot = rows.reduce((a, r) => ({ reqs: a.reqs + r.reqs, ptok: a.ptok + r.ptok, ctok: a.ctok + r.ctok, fail: a.fail + r.fail }), { reqs: 0, ptok: 0, ctok: 0, fail: 0 });
+  return `📊 مصرف ${days === 1 ? "امروز" : days + " روز اخیر"} (UTC)\n\n` +
+    rows.map((r) => `${ROLE[r.role] || "•"} ${r.model}\n   ${r.reqs} درخواست (${r.ok} موفق، ${r.fail} خطا)${r.ptok + r.ctok ? ` | ${r.ptok}+${r.ctok} توکن` : ""}${r.ok ? ` | میانگین ${(r.ms / r.ok / 1000).toFixed(1)}s` : ""}`).join("\n") +
+    `\n\nجمع: ${tot.reqs} درخواست، ${tot.ptok + tot.ctok} توکن، ${tot.fail} خطا\n(اگر سرویس شمارش توکن نفرستد، عدد تخمینی است. مسابقه‌ی چندمدلی هر مدل را جدا می‌شمارد.)\n/usage 7 برای هفته`;
+}
+
+
+// ---------- پنل «تیم مدل‌ها» ----------
+
+const ROLES = {
+  vision: { emoji: "👁", label: "بینا", hint: "چشم مدل اصلی: اسکرین‌شات و عکس را به توضیح متنی (با OCR) تبدیل می‌کند" },
+  image: { emoji: "🎨", label: "تصویرساز", hint: "ساخت عکس وقتی کاربر بخواهد" },
+  stt: { emoji: "🎤", label: "شنوا", hint: "تبدیل ویس به متن" },
+  reviewer: { emoji: "🔍", label: "داور", hint: "نظر دوم برای کد و تصمیم‌های مهم" }
+};
+const CF_PSEUDO = { key: CF_IMAGE_KEY, provider: "cf", id: "@cf/black-forest-labs/flux-1-schnell", free: true, vision: false, type: "g", score: 100, cd: 0, fails: 0, ms: 0, p: null };
+
+async function renderTeamPanel(env, note = "") {
+  const rt = await loadRouter(env, true);
+  if (!rt.providers.length) return "اول با /addkey یک سرویس اضافه کن.";
+  const cfOk = !!(await getCredential(env, browseService(env)));
+  const exists = (k) => k === CF_IMAGE_KEY ? cfOk : !!findEntry(rt, k);
+  const main = rt.cfg.mode === "pin" ? `ثابت: ${rt.cfg.pin}` : rt.cfg.mode === "auto" ? `خودکار (مسابقه‌ی ${rt.cfg.race} مدل رایگان)` : "متغیرهای محیطی";
+  const line = (k) => {
+    const v = rt.cfg.roles[k];
+    const val = v ? (exists(v) ? v : `⚠️ ${v} (دیگر در فهرست نیست)`)
+      : k === "image" ? (cfOk ? "پیش‌فرض: FLUX رایگان کلودفلر" : "—")
+      : k === "stt" ? (pickSttEntry(rt) ? `خودکار: ${pickSttEntry(rt).key}` : "—")
+      : k === "vision" ? "— (اگر مدل اصلی بینا نباشد، تصویر رد می‌شود)" : "—";
+    return `${ROLES[k].emoji} ${ROLES[k].label}: ${val}\n    ↳ ${ROLES[k].hint}`;
+  };
+  const text = (note ? note + "\n\n" : "") +
+    "🧩 تیم مدل‌ها — هر مدل برای کاری که در آن خوب است\n\n" +
+    `🧠 اصلی (گفتگو و کدنویسی): ${main}\n    ↳ مغز ربات؛ مدل کدنویس قوی‌ات را اینجا بگذار\n\n` +
+    Object.keys(ROLES).map(line).join("\n\n") +
+    "\n\nمدل اصلی خودش تصویر یا صدا نمی‌فهمد؛ همکارانش برایش «چشم» و «گوش» می‌شوند، و او همچنان کدنویسی می‌کند.";
+  const cb = (text, data) => ({ text, callback_data: data });
+  const rows = [[cb("🧠 تغییر مدل اصلی", "m:pm")]];
+  for (const k of Object.keys(ROLES)) {
+    rows.push([cb(`${ROLES[k].emoji} ${ROLES[k].label}: انتخاب`, `m:pr:${k}`), ...(rt.cfg.roles[k] ? [cb("🗑 خالی", `m:rc:${k}`)] : [])]);
+  }
+  rows.push([cb("🔙 پنل مدل‌ها", "m:menu")]);
+  return { text, markup: { inline_keyboard: rows } };
 }
