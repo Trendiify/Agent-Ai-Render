@@ -94,6 +94,9 @@ const EXEC_RULES = [
 
 export default {
   async fetch(request, env, ctx) {
+    const reqUrl = new URL(request.url);
+    if (reqUrl.pathname === "/app" || reqUrl.pathname === "/app/") return appPage();
+    if (reqUrl.pathname.startsWith("/api/")) return handleApi(request, env, reqUrl);
     if (request.method !== "POST") {
       return new Response("Agent is running.", { status: 200 });
     }
@@ -122,6 +125,7 @@ export default {
       if (chatId !== String(env.OWNER_ID)) return new Response("OK");
       if (cq && String(cq.from?.id) !== String(env.OWNER_ID)) return new Response("OK");
       notifyChat = chatId;
+      if (reqUrl.origin !== originSeen) { originSeen = reqUrl.origin; await setSetting(env, "worker_origin", reqUrl.origin).catch(() => {}); }
 
       // جلوگیری از پردازش تکراری (تلگرام اگر دیر جواب بگیرد دوباره می‌فرستد)
       if (typeof payload.update_id === "number") {
@@ -863,7 +867,7 @@ async function handleCommand(env, chatId, text, msgId) {
         "/learn متن ← یک دستور/اسکیل مستقیم یاد بده\n/delskill نام ← حذف اسکیل\n/forget شماره ← حذف یک حافظه\n" +
         "/reset پاک کردن تاریخچه گفتگو\n/report گزارش یادگیری هفته\n/quiet و /verbose نمایش یا پنهان کردن پیام «🧠 یاد گرفتم»\n" +
         "/connect نام آدرس توکن ← اتصال یک سرویس\n/services سرویس‌های متصل\n/disconnect نام ← قطع و حذف توکن\n/audit تاریخچه کارهایی که روی سرویس‌ها کردم\n" +
-        "/addkey نام کلید ← افزودن کلید یک سرویس مدل (openrouter, groq, gemini, cerebras, mistral, tokenharbor)\n/models فهرست مدل‌های رایگان | /model use شماره | /model auto\n/keys کلیدها | /removekey نام | /who on|off | /usage مصرف مدل‌ها\n/model وضعیت مدل‌ها (/model test برای تست زنده)\n/exec تست سرور اجرای کد\n/file اطلاعات فایل اخیر و پیش‌نویس‌ها\n/drafts پیش‌نویس‌های چندبخشی\n/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
+        "/addkey نام کلید ← افزودن کلید یک سرویس مدل (openrouter, groq, gemini, cerebras, mistral, tokenharbor)\n/models فهرست مدل‌های رایگان | /model use شماره | /model auto\n/dashboard داشبورد (مینی‌اپ) | /keys کلیدها | /removekey نام | /who on|off | /usage مصرف مدل‌ها\n/model وضعیت مدل‌ها (/model test برای تست زنده)\n/exec تست سرور اجرای کد\n/file اطلاعات فایل اخیر و پیش‌نویس‌ها\n/drafts پیش‌نویس‌های چندبخشی\n/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
 
     case "/skills": {
       const r = await env.DB.prepare("SELECT name, instructions FROM skills ORDER BY name").all();
@@ -994,6 +998,14 @@ async function handleCommand(env, chatId, text, msgId) {
 
     case "/usage":
       return send(env, chatId, await usageReport(env, Math.min(30, Math.max(1, parseInt(arg, 10) || 1))));
+
+    case "/dashboard": {
+      const origin = env.WORKER_URL ? String(env.WORKER_URL).replace(/\/+$/, "") : await getSetting(env, "worker_origin");
+      if (!origin) return send(env, chatId, "آدرس ورکر هنوز مشخص نیست؛ یک پیام دیگر بفرست و دوباره /dashboard بزن، یا متغیر WORKER_URL را بگذار.");
+      const url = origin + "/app";
+      await tg(env, "setChatMenuButton", { chat_id: chatId, menu_button: { type: "web_app", text: "داشبورد", web_app: { url } } }).catch(() => {});
+      return send(env, chatId, "🎛 داشبورد ربات آماده است (دکمه‌ی «داشبورد» کنار نوار پیام هم اضافه شد).", { inline_keyboard: [[{ text: "🎛 باز کردن داشبورد", web_app: { url } }]] });
+    }
 
     case "/team":
       return sendView(env, chatId, await renderTeamPanel(env));
@@ -1375,7 +1387,8 @@ async function ensureSchema(env) {
     q("CREATE TABLE IF NOT EXISTS drafts (name TEXT, part INTEGER, content TEXT, ts INTEGER, PRIMARY KEY (name, part))"),
     q("CREATE TABLE IF NOT EXISTS blobs (id TEXT, idx INTEGER, data TEXT, PRIMARY KEY (id, idx))"),
     q("CREATE TABLE IF NOT EXISTS providers (name TEXT PRIMARY KEY, kind TEXT, base_url TEXT, key_enc TEXT, catalog TEXT, state TEXT, cooldown_until INTEGER, ts INTEGER)"),
-    q("CREATE TABLE IF NOT EXISTS usage (day TEXT, model TEXT, role TEXT, reqs INTEGER, ok INTEGER, fail INTEGER, ptok INTEGER, ctok INTEGER, ms INTEGER, PRIMARY KEY (day, model, role))")
+    q("CREATE TABLE IF NOT EXISTS usage (day TEXT, model TEXT, role TEXT, reqs INTEGER, ok INTEGER, fail INTEGER, ptok INTEGER, ctok INTEGER, ms INTEGER, PRIMARY KEY (day, model, role))"),
+    q("CREATE TABLE IF NOT EXISTS cf_image (id INTEGER PRIMARY KEY CHECK (id = 1), token_enc TEXT, account_id TEXT, ts INTEGER)")
   ]);
   schemaReady = true;
 }
@@ -2976,7 +2989,7 @@ async function renderModelList(env, provIdx = 0, page = 1, all = false) {
   const role = (await getSetting(env, "pick_role")) || "";
   const wantType = role === "image" ? "g" : role === "stt" ? "s" : "c";
   let source = (pf ? entryList(pf) : rt.providers.flatMap((p) => entryList(p))).filter((x) => x.type === wantType && (role !== "vision" || x.vision));
-  if (role === "image" && !pf && (await getCredential(env, browseService(env)))) source = [CF_PSEUDO, ...source];
+  if (role === "image" && !pf && (await hasFluxKey(env))) source = [CF_PSEUDO, ...source];
   const list = source
     .filter((x) => (all || x.free) && (!filter || x.key.toLowerCase().includes(filter)))
     .sort((a, b) => b.score - a.score);
@@ -3162,6 +3175,37 @@ async function visionProxy(env, rt, messages, opts) {
 
 const CF_IMAGE_KEY = "cf/@cf/black-forest-labs/flux-1-schnell";
 
+// توکن FLUX کاملاً جدا از اتصال «/connect cloudflare» (که برای ساخت Worker/سایت استفاده می‌شود) نگه داشته می‌شود؛
+// کسی که فقط می‌خواهد ربات برایش Worker بسازد، مجبور نیست دسترسی Workers AI هم بدهد.
+async function getFluxKeyRow(env) {
+  return env.DB.prepare("SELECT token_enc, account_id FROM cf_image WHERE id = 1").first();
+}
+async function hasFluxKey(env) {
+  return !!(await getFluxKeyRow(env));
+}
+async function setFluxKey(env, token, accountId) {
+  await env.DB.prepare(
+    "INSERT INTO cf_image (id, token_enc, account_id, ts) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET token_enc = excluded.token_enc, account_id = excluded.account_id, ts = excluded.ts"
+  ).bind(await encryptSecret(env, token), accountId || "", Date.now()).run();
+}
+async function clearFluxKey(env) {
+  await env.DB.prepare("DELETE FROM cf_image WHERE id = 1").run();
+}
+async function fluxContext(env) {
+  const row = await getFluxKeyRow(env);
+  if (!row) return { error: "توکن ساخت تصویر (FLUX) تنظیم نشده. در /team ← 🎨 تصویرساز ← «افزودن توکن FLUX» را بزن." };
+  const token = await decryptSecret(env, row.token_enc);
+  const d = { cred: { header: "Authorization", prefix: "Bearer ", secret_enc: await encryptSecret(env, token) }, base: "https://api.cloudflare.com/client/v4" };
+  let acc = row.account_id;
+  if (!acc) {
+    const r = await cfRaw(env, d, "/accounts");
+    try { acc = JSON.parse(r.text).result[0].id; } catch { acc = null; }
+    if (acc) await env.DB.prepare("UPDATE cf_image SET account_id = ? WHERE id = 1").bind(acc).run();
+  }
+  if (!acc) return { error: "شناسه‌ی حساب کلودفلر پیدا نشد؛ توکن را دوباره بررسی کن." };
+  return { d, acc };
+}
+
 function b64ToBytes(b64) {
   if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
   const bin = atob(b64), out = new Uint8Array(bin.length);
@@ -3185,13 +3229,13 @@ async function toolGenerateImage(env, chatId, t) {
   if (!prompt) return "prompt خالی بود.";
   const rt = await loadRouter(env);
   let role = rt.cfg.roles.image;
-  if (!role && (await getCredential(env, browseService(env)))) role = CF_IMAGE_KEY;
-  if (!role) return "مدل تصویرساز تعیین نشده. به کاربر بگو: در /model ← 🧩 تیم مدل‌ها یک مدل «تصویرساز» انتخاب کند (یا cloudflare را /connect کند تا FLUX رایگان کار کند).";
+  if (!role && (await hasFluxKey(env))) role = CF_IMAGE_KEY;
+  if (!role) return "مدل تصویرساز تعیین نشده. به کاربر بگو: در /team ← 🎨 تصویرساز، یا یک مدل انتخاب کند یا توکن FLUX کلودفلر را اضافه کند.";
 
   const t0 = Date.now();
   let bytes = null;
   if (role.startsWith("cf/")) {
-    const c = await cloudflareContext(env);
+    const c = await fluxContext(env);
     if (c.error) return c.error;
     const res = await cfRaw(env, c.d, `/accounts/${c.acc}/ai/run/${role.slice(3)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: prompt.slice(0, 2048), steps: 4 }) });
     await audit(env, "image", "GENERATE", role, res.status, false).catch(() => {});
@@ -3323,13 +3367,13 @@ const CF_PSEUDO = { key: CF_IMAGE_KEY, provider: "cf", id: "@cf/black-forest-lab
 async function renderTeamPanel(env, note = "") {
   const rt = await loadRouter(env, true);
   if (!rt.providers.length) return "اول با /addkey یک سرویس اضافه کن.";
-  const cfOk = !!(await getCredential(env, browseService(env)));
+  const cfOk = await hasFluxKey(env);
   const exists = (k) => k === CF_IMAGE_KEY ? cfOk : !!findEntry(rt, k);
   const main = rt.cfg.mode === "pin" ? `ثابت: ${rt.cfg.pin}` : rt.cfg.mode === "auto" ? `خودکار (مسابقه‌ی ${rt.cfg.race} مدل رایگان)` : "متغیرهای محیطی";
   const line = (k) => {
     const v = rt.cfg.roles[k];
     const val = v ? (exists(v) ? v : `⚠️ ${v} (دیگر در فهرست نیست)`)
-      : k === "image" ? (cfOk ? "پیش‌فرض: FLUX رایگان کلودفلر" : "—")
+      : k === "image" ? (cfOk ? "پیش‌فرض: FLUX (توکن اختصاصی ثبت‌شده)" : "—")
       : k === "stt" ? (pickSttEntry(rt) ? `خودکار: ${pickSttEntry(rt).key}` : "—")
       : k === "vision" ? "— (اگر مدل اصلی بینا نباشد، تصویر رد می‌شود)" : "—";
     return `${ROLES[k].emoji} ${ROLES[k].label}: ${val}\n    ↳ ${ROLES[k].hint}`;
@@ -3347,3 +3391,301 @@ async function renderTeamPanel(env, note = "") {
   rows.push([cb("🔙 پنل مدل‌ها", "m:menu")]);
   return { text, markup: { inline_keyboard: rows } };
 }
+
+
+// ==================== مینی‌اپ تلگرام (داشبورد) ====================
+// ورود با initData تلگرام (امضای HMAC با توکن ربات)؛ فقط مالک. رمز و لینک لازم نیست.
+
+let originSeen = "";
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }
+});
+
+async function hmacSha256(keyBytes, msg) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, typeof msg === "string" ? new TextEncoder().encode(msg) : msg));
+}
+const toHex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function verifyInitData(env, initData) {
+  if (!initData || initData.length > 4096) return { ok: false, error: "برای ورود، داشبورد را از داخل تلگرام باز کن (/dashboard)." };
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return { ok: false, error: "initData نامعتبر است." };
+  params.delete("hash");
+  const dcs = [...params.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = await hmacSha256(new TextEncoder().encode("WebAppData"), String(env.TELEGRAM_TOKEN || ""));
+  const calc = toHex(await hmacSha256(secret, dcs));
+  let diff = calc.length ^ hash.length;
+  for (let i = 0; i < calc.length && i < hash.length; i++) diff |= calc.charCodeAt(i) ^ hash.charCodeAt(i);
+  if (diff) return { ok: false, error: "امضای initData نامعتبر است." };
+  const authDate = parseInt(params.get("auth_date") || "0", 10);
+  if (!authDate || Date.now() / 1000 - authDate > 86400) return { ok: false, error: "نشست منقضی شد؛ داشبورد را دوباره از تلگرام باز کن." };
+  let user = null;
+  try { user = JSON.parse(params.get("user") || "null"); } catch {}
+  if (!user || !user.id) return { ok: false, error: "کاربر در initData نیست." };
+  return { ok: true, user };
+}
+
+function appPage() {
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  return new Response(APP_HTML.replaceAll("__NONCE__", nonce), {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}' https://telegram.org; style-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org https://telegram.org`
+    }
+  });
+}
+
+async function handleApi(request, env, url) {
+  try { await ensureSchema(env); } catch (e) { return json({ error: "دیتابیس: " + e.message }, 500); }
+  const auth = await verifyInitData(env, request.headers.get("X-Tg-Init") || "");
+  if (!auth.ok) return json({ error: auth.error }, 401);
+  if (!env.OWNER_ID || String(auth.user.id) !== String(env.OWNER_ID)) return json({ error: "دسترسی فقط برای مالک ربات است." }, 403);
+
+  const method = request.method, path = url.pathname.replace(/\/+$/, "");
+  let body = {};
+  if (method !== "GET" && method !== "DELETE") {
+    const t = await request.text();
+    if (t.length > 300000) return json({ error: "درخواست خیلی بزرگ است." }, 413);
+    try { body = t ? JSON.parse(t) : {}; } catch { return json({ error: "JSON نامعتبر" }, 400); }
+  }
+  try {
+    const r = await apiRoute(env, method, path, url, body);
+    return json(r === undefined ? { ok: true } : r);
+  } catch (e) {
+    return json({ error: String((e && e.message) || e).slice(0, 300) }, (e && e.status) || 500);
+  }
+}
+
+class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const bad = (msg, status = 400) => { throw new ApiError(status, msg); };
+
+async function countOf(env, sql, ...b) { return (await env.DB.prepare(sql).bind(...b).first()).c; }
+
+async function apiState(env, origin) {
+  const rt = await loadRouter(env, true);
+  const now = Date.now();
+  const services = await listServices(env);
+  const day = new Date().toISOString().slice(0, 10);
+  await flushUsage(env);
+  const today = await env.DB.prepare("SELECT COALESCE(SUM(reqs),0) AS reqs, COALESCE(SUM(ok),0) AS ok, COALESCE(SUM(fail),0) AS fail, COALESCE(SUM(ptok+ctok),0) AS tokens FROM usage WHERE day = ?").bind(day).first();
+  return {
+    origin,
+    mode: rt.cfg.mode, pin: rt.cfg.pin, race: rt.cfg.race, roles: rt.cfg.roles,
+    envModel: env.AI_MODEL || "",
+    providers: rt.providers.map((p) => {
+      const l = entryList(p);
+      return { name: p.name, kind: p.kind, base: p.base, total: l.length, chat: l.filter((x) => x.type === "c").length, free: l.filter((x) => x.type === "c" && x.free).length, cooling: l.filter((x) => x.cd > now).length, authFail: p.cd > now };
+    }),
+    services: services.map((x) => ({ name: x.name, base: x.base_url })),
+    counts: {
+      memories: await countOf(env, "SELECT COUNT(*) AS c FROM memories"), skills: await countOf(env, "SELECT COUNT(*) AS c FROM skills"),
+      messages: await countOf(env, "SELECT COUNT(*) AS c FROM messages"), drafts: await countOf(env, "SELECT COUNT(DISTINCT name) AS c FROM drafts")
+    },
+    today,
+    flags: {
+      vault: !!env.VAULT_KEY, exec: execEnabled(env), browse: browseEnabled(services, env), github: !!(env.GITHUB_TOKEN && env.GITHUB_REPO),
+      showModel: (await getSetting(env, "show_model")) === "1", showLearning: (await getSetting(env, "show_learning")) !== "0",
+      cfImage: await hasFluxKey(env)
+    }
+  };
+}
+
+async function apiModels(env, url) {
+  const rt = await loadRouter(env, true);
+  const type = url.searchParams.get("type") || "c", prov = url.searchParams.get("provider") || "";
+  const free = url.searchParams.get("free") !== "0", q = (url.searchParams.get("q") || "").toLowerCase(), vision = url.searchParams.get("vision") === "1";
+  let list = rt.providers.filter((p) => !prov || p.name === prov).flatMap((p) => entryList(p))
+    .filter((x) => x.type === type && (!free || x.free) && (!vision || x.vision) && (!q || x.key.toLowerCase().includes(q)));
+  if (type === "g" && !prov && (await hasFluxKey(env)) && (!q || CF_PSEUDO.key.includes(q))) list = [CF_PSEUDO, ...list];
+  list.sort((a, b) => b.score - a.score);
+  const now = Date.now();
+  return {
+    total: list.length,
+    items: list.slice(0, 200).map((x) => ({ key: x.key, provider: x.provider, id: x.id, free: x.free, vision: x.vision, ctx: x.ctx, type: x.type, cooling: x.cd > now, ms: x.ms, fails: x.fails }))
+  };
+}
+
+async function addProviderCore(env, name, key, baseArg) {
+  if (!env.VAULT_KEY) bad("اول باید Secret به نام VAULT_KEY ساخته شود (برای رمزنگاری کلیدها).");
+  name = String(name || "").toLowerCase();
+  if (!/^[a-z0-9_-]{2,30}$/.test(name)) bad("نام باید ۲ تا ۳۰ حرف انگلیسی/عدد/خط‌تیره باشد.");
+  if (!key || String(key).length < 6) bad("کلید خالی یا خیلی کوتاه است.");
+  const kind = PRESETS[name] ? name : "custom";
+  const base = String(baseArg || (PRESETS[name] && PRESETS[name].base) || "").replace(/\/+$/, "");
+  if (!base) bad("برای سرویس غیرآماده، آدرس پایه (…/v1) لازم است.");
+  if (!/^https:\/\//i.test(base)) bad("فقط آدرس https پذیرفته می‌شود.");
+  const d = await discoverModels(base, String(key), kind);
+  if (d.error) bad(`${name}: ${d.error}`);
+  await env.DB.prepare(
+    "INSERT INTO providers (name, kind, base_url, key_enc, catalog, state, cooldown_until, ts) VALUES (?, ?, ?, ?, ?, '{}', 0, ?) " +
+    "ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, base_url = excluded.base_url, key_enc = excluded.key_enc, catalog = excluded.catalog, state = '{}', cooldown_until = 0, ts = excluded.ts"
+  ).bind(name, kind, base, await encryptSecret(env, String(key)), JSON.stringify(d.catalog), Date.now()).run();
+  if (((await getSetting(env, "model_mode")) || "env") === "env") await setSetting(env, "model_mode", "auto");
+  resetRouter();
+  return { ok: true, name, total: d.catalog.length, free: d.catalog.filter((e) => e.f).length, tier: !!(PRESETS[name] && PRESETS[name].tier) };
+}
+
+async function apiRoute(env, method, path, url, body) {
+  const key = `${method} ${path}`;
+  const origin = url.origin;
+
+  if (key === "GET /api/state") return await apiState(env, origin);
+  if (key === "GET /api/models") return await apiModels(env, url);
+
+  if (key === "POST /api/mode") {
+    const mode = String(body.mode || "");
+    if (!["auto", "pin", "env"].includes(mode)) bad("حالت نامعتبر");
+    const rt = await loadRouter(env, true);
+    if (mode !== "env" && !rt.providers.length) bad("اول یک سرویس مدل اضافه کن.");
+    if (mode === "pin") {
+      const e = findEntry(rt, String(body.pin || ""));
+      if (!e || e.type !== "c") bad("مدل انتخاب‌شده در فهرست نیست.");
+      await setSetting(env, "model_pin", e.key);
+    }
+    if (body.race !== undefined) {
+      const n = parseInt(body.race, 10);
+      if (!(n >= 1 && n <= 4)) bad("هم‌زمانی باید ۱ تا ۴ باشد.");
+      await setSetting(env, "model_race", String(n));
+    }
+    await setSetting(env, "model_mode", mode); resetRouter();
+    return { ok: true };
+  }
+
+  if (key === "POST /api/role") {
+    const role = String(body.role || "");
+    if (!ROLES[role]) bad("نقش نامعتبر");
+    const k = String(body.key || "");
+    if (k) {
+      const rt = await loadRouter(env, true);
+      const exists = k === CF_IMAGE_KEY ? await hasFluxKey(env) : !!findEntry(rt, k);
+      if (!exists) bad("مدل انتخاب‌شده در فهرست نیست.");
+    }
+    await setSetting(env, "role_" + role, k); resetRouter();
+    return { ok: true };
+  }
+
+  if (key === "POST /api/provider") return await addProviderCore(env, body.name, body.key, body.base);
+  let m;
+  if ((m = path.match(/^\/api\/provider\/([a-z0-9_-]+)$/)) && method === "DELETE") return { ok: true, message: await cmdRemoveKey(env, m[1]) };
+  if (key === "POST /api/provider/refresh") return { ok: true, message: await cmdRefresh(env, String(body.name || "")) };
+  if (key === "POST /api/test") return { ok: true, text: await modelTestText(env) };
+
+  if (key === "GET /api/usage") {
+    const days = Math.min(30, Math.max(1, parseInt(url.searchParams.get("days") || "7", 10) || 7));
+    await flushUsage(env);
+    const since = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
+    const byDay = (await env.DB.prepare("SELECT day, SUM(reqs) AS reqs, SUM(ok) AS ok, SUM(fail) AS fail, SUM(ptok) AS ptok, SUM(ctok) AS ctok FROM usage WHERE day >= ? GROUP BY day ORDER BY day").bind(since).all()).results;
+    const byModel = (await env.DB.prepare("SELECT model, role, SUM(reqs) AS reqs, SUM(ok) AS ok, SUM(fail) AS fail, SUM(ptok) AS ptok, SUM(ctok) AS ctok, SUM(ms) AS ms FROM usage WHERE day >= ? GROUP BY model, role ORDER BY reqs DESC LIMIT 50").bind(since).all()).results;
+    return { days, since, byDay, byModel };
+  }
+
+  if (key === "GET /api/memories") return { items: (await env.DB.prepare("SELECT id, content, created_at FROM memories ORDER BY id DESC LIMIT 200").all()).results };
+  if (key === "POST /api/memories") {
+    const c = clip(String(body.content || ""), 300);
+    if (!c) bad("متن خالی است.");
+    await env.DB.prepare("INSERT OR IGNORE INTO memories (content, created_at) VALUES (?, ?)").bind(c, Date.now()).run();
+    return { ok: true };
+  }
+  if ((m = path.match(/^\/api\/memories\/(\d+)$/)) && method === "DELETE") { await env.DB.prepare("DELETE FROM memories WHERE id = ?").bind(parseInt(m[1], 10)).run(); return { ok: true }; }
+
+  if (key === "GET /api/skills") return { items: (await env.DB.prepare("SELECT name, instructions, updated_at FROM skills ORDER BY name").all()).results };
+  if (key === "POST /api/skills") {
+    const name = clip(String(body.name || ""), 60), ins = clip(String(body.instructions || ""), 1200);
+    if (!name || !ins) bad("نام و دستورالعمل لازم است.");
+    await env.DB.prepare("INSERT INTO skills (name, instructions, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET instructions = excluded.instructions, updated_at = excluded.updated_at").bind(name, ins, Date.now()).run();
+    return { ok: true };
+  }
+  if ((m = path.match(/^\/api\/skills\/(.+)$/)) && method === "DELETE") { await env.DB.prepare("DELETE FROM skills WHERE name = ?").bind(decodeURIComponent(m[1])).run(); return { ok: true }; }
+
+  if (key === "GET /api/persona") return { persona: (await getSetting(env, "persona")) || "", default: BASE_PERSONA };
+  if (key === "POST /api/persona") {
+    const t = String(body.persona || "").trim().slice(0, 2000);
+    if (t) await setSetting(env, "persona", t); else await env.DB.prepare("DELETE FROM settings WHERE key = 'persona'").run();
+    return { ok: true };
+  }
+
+  if (key === "POST /api/settings") {
+    if (body.showModel !== undefined) await setSetting(env, "show_model", body.showModel ? "1" : "0");
+    if (body.showLearning !== undefined) await setSetting(env, "show_learning", body.showLearning ? "1" : "0");
+    return { ok: true };
+  }
+
+  if (key === "GET /api/services") return { items: (await env.DB.prepare("SELECT name, base_url, header FROM credentials ORDER BY name").all()).results };
+  if (key === "POST /api/services") {
+    if (!env.VAULT_KEY) bad("اول باید Secret به نام VAULT_KEY ساخته شود.");
+    const name = String(body.name || "").toLowerCase();
+    if (!/^[a-z0-9_-]{2,30}$/.test(name)) bad("نام باید ۲ تا ۳۰ حرف انگلیسی/عدد/خط‌تیره باشد.");
+    let base;
+    try { base = new URL(String(body.base || "")); } catch { bad("آدرس نامعتبر است."); }
+    if (base.protocol !== "https:") bad("فقط آدرس https پذیرفته می‌شود.");
+    const token = String(body.token || "");
+    if (token.length < 4) bad("توکن خالی است.");
+    const header = String(body.header || "Authorization");
+    if (!/^[A-Za-z0-9-]{1,40}$/.test(header)) bad("نام هدر نامعتبر است.");
+    const prefix = body.prefix === undefined || body.prefix === "" ? (header.toLowerCase() === "authorization" ? "Bearer " : "") : (body.prefix === "-" ? "" : String(body.prefix).slice(0, 20) + " ");
+    await env.DB.prepare(
+      "INSERT INTO credentials (name, base_url, header, prefix, secret_enc, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET base_url = excluded.base_url, header = excluded.header, prefix = excluded.prefix, secret_enc = excluded.secret_enc"
+    ).bind(name, (base.origin + base.pathname).replace(/\/$/, ""), header, prefix, await encryptSecret(env, token), Date.now()).run();
+    return { ok: true };
+  }
+  if ((m = path.match(/^\/api\/services\/([a-z0-9_-]+)$/)) && method === "DELETE") { await env.DB.prepare("DELETE FROM credentials WHERE name = ?").bind(m[1]).run(); return { ok: true }; }
+
+  if (key === "GET /api/audit") return { items: (await env.DB.prepare("SELECT ts, service, method, url, status, approved FROM audit ORDER BY id DESC LIMIT 60").all()).results };
+  if (key === "GET /api/drafts") return { items: (await env.DB.prepare("SELECT name, COUNT(*) AS n, SUM(LENGTH(content)) AS chars FROM drafts GROUP BY name").all()).results };
+  if (key === "POST /api/drafts/clear") { await env.DB.prepare("DELETE FROM drafts").run(); return { ok: true }; }
+  if (key === "POST /api/history/clear") { await env.DB.prepare("DELETE FROM messages").run(); return { ok: true }; }
+
+  // ترکیب‌ها (کمبو): ذخیره‌ی حالت مدل اصلی + نقش‌ها
+  if (key === "GET /api/combos") return { items: safeJson(await getSetting(env, "combos"), {}) };
+  if (key === "POST /api/combos") {
+    const name = clip(String(body.name || ""), 40);
+    if (!name) bad("نام ترکیب خالی است.");
+    const rt = await loadRouter(env, true);
+    const all = safeJson(await getSetting(env, "combos"), {});
+    if (!all[name] && Object.keys(all).length >= 12) bad("حداکثر ۱۲ ترکیب.");
+    all[name] = { mode: rt.cfg.mode, pin: rt.cfg.pin, race: rt.cfg.race, roles: rt.cfg.roles };
+    await setSetting(env, "combos", JSON.stringify(all));
+    return { ok: true };
+  }
+  if (key === "POST /api/combos/apply") {
+    const all = safeJson(await getSetting(env, "combos"), {});
+    const c = all[String(body.name || "")];
+    if (!c) bad("ترکیب پیدا نشد.", 404);
+    await setSetting(env, "model_mode", c.mode); await setSetting(env, "model_pin", c.pin || ""); await setSetting(env, "model_race", String(c.race || 2));
+    for (const r of Object.keys(ROLES)) await setSetting(env, "role_" + r, (c.roles && c.roles[r]) || "");
+    resetRouter();
+    return { ok: true };
+  }
+  if ((m = path.match(/^\/api\/combos\/(.+)$/)) && method === "DELETE") {
+    const all = safeJson(await getSetting(env, "combos"), {});
+    delete all[decodeURIComponent(m[1])];
+    await setSetting(env, "combos", JSON.stringify(all));
+    return { ok: true };
+  }
+
+  if (key === "GET /api/telegram") {
+    const info = await (await tg(env, "getWebhookInfo", {})).json().catch(() => null);
+    return { expected: origin, info: (info && info.result) || null };
+  }
+  if (key === "POST /api/telegram/webhook") {
+    const res = await (await tg(env, "setWebhook", { url: origin + "/", ...(env.WEBHOOK_SECRET ? { secret_token: env.WEBHOOK_SECRET } : {}) })).json().catch(() => null);
+    if (!res || !res.ok) bad("تنظیم وب‌هوک ناموفق بود: " + ((res && res.description) || "پاسخ نامعتبر"));
+    return { ok: true };
+  }
+
+  if (key === "POST /api/backup") {
+    const r = await backupToGitHub(env);
+    if (r === false) bad("GITHUB_TOKEN یا GITHUB_REPO تنظیم نشده.");
+    return { ok: true };
+  }
+  if (key === "POST /api/restore") return { ok: true, result: await restoreFromGitHub(env) };
+
+  bad("مسیر ناشناخته", 404);
+}
+
+const APP_HTML = "<!doctype html>\n<html lang=\"fa\" dir=\"rtl\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<title>\u062f\u0627\u0634\u0628\u0648\u0631\u062f \u0627\u06cc\u062c\u0646\u062a</title>\n<script nonce=\"__NONCE__\" src=\"https://telegram.org/js/telegram-web-app.js\"></script>\n<style nonce=\"__NONCE__\">\n:root{\n  --bg:#f2f2f7; --card:#ffffff; --text:#111; --sub:#6b7280; --line:#e5e7eb;\n  --accent:#2563eb; --accent-ink:#fff; --danger:#dc2626; --ok:#16a34a; --warn:#d97706;\n  --chip:#eef2ff; --pad:14px; color-scheme:light;\n}\n@media (prefers-color-scheme:dark){\n  :root{ --bg:#0e0e11; --card:#17181c; --text:#f1f1f3; --sub:#9aa0aa; --line:#2a2b30; --chip:#1e2130; color-scheme:dark; }\n}\n*{box-sizing:border-box}\nhtml,body{height:100%}\nbody{\n  margin:0; background:var(--bg); color:var(--text);\n  font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Vazirmatn,Tahoma,sans-serif;\n  padding-top:env(safe-area-inset-top,0); padding-bottom:calc(env(safe-area-inset-bottom,0) + 64px);\n}\nbody::before{content:\"\";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0);background:var(--bg);z-index:10}\n.wrap{max-width:560px;margin:0 auto;padding:12px}\nh1{font-size:17px;margin:14px 2px 8px}\n.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:var(--pad);margin-bottom:12px}\n.row{display:flex;align-items:center;justify-content:space-between;gap:10px}\n.row+.row{margin-top:10px}\n.sub{color:var(--sub);font-size:12.5px;line-height:1.7}\n.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}\n.chip{display:inline-flex;align-items:center;gap:4px;background:var(--chip);color:var(--accent);border-radius:999px;padding:3px 10px;font-size:12px;white-space:nowrap}\n.chip.ok{color:var(--ok)} .chip.warn{color:var(--warn)} .chip.danger{color:var(--danger)}\n.btn{appearance:none;border:none;border-radius:10px;padding:10px 14px;font-size:14px;font-weight:600;cursor:pointer;background:var(--chip);color:var(--text)}\n.btn.primary{background:var(--accent);color:var(--accent-ink)}\n.btn.danger{background:#fde2e1;color:var(--danger)}\n.btn.block{width:100%}\n.btn:disabled{opacity:.45;pointer-events:none}\n.btn-row{display:flex;gap:8px;flex-wrap:wrap}\ninput,textarea,select{\n  width:100%;background:var(--bg);border:1px solid var(--line);border-radius:10px;color:var(--text);\n  padding:10px 12px;font-size:14px;font-family:inherit;\n}\ntextarea{resize:vertical;min-height:70px}\nlabel{font-size:12.5px;color:var(--sub);display:block;margin:8px 0 4px}\n.list-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-top:1px solid var(--line)}\n.list-item:first-child{border-top:none;padding-top:0}\n.tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 2px 10px;position:sticky;top:0;background:var(--bg);z-index:5;margin:0 -2px}\n.tab{flex:0 0 auto;padding:8px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--sub);font-size:13px;font-weight:600;white-space:nowrap}\n.tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}\n.muted{color:var(--sub);font-size:13px;text-align:center;padding:20px 0}\n.toast{position:fixed;bottom:calc(env(safe-area-inset-bottom,0)+14px);left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:9px 16px;border-radius:10px;font-size:13px;z-index:50;opacity:0;transition:opacity .2s;max-width:88%;text-align:center}\n.toast.show{opacity:1}\n.sep{height:1px;background:var(--line);margin:10px 0}\n.small{font-size:12px;color:var(--sub)}\n.spark{display:flex;align-items:flex-end;gap:3px;height:40px}\n.spark div{flex:1;background:var(--accent);border-radius:3px 3px 0 0;min-height:2px;opacity:.85}\ncode.kv{background:var(--chip);border-radius:6px;padding:1px 6px;font-size:12px;direction:ltr;display:inline-block}\n.skel{height:14px;background:var(--line);border-radius:6px;margin:6px 0;animation:pulse 1.2s infinite ease-in-out}\n@keyframes pulse{0%,100%{opacity:.5}50%{opacity:1}}\n::placeholder{color:var(--sub);opacity:.7}\na{color:var(--accent)}\n.err{color:var(--danger);font-size:13px;padding:6px 0}\n.hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}\n.hdr b{font-size:14px}\n.gear{font-size:13px;color:var(--accent);cursor:pointer}\n.pre{white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.8;background:var(--bg);border-radius:10px;padding:10px;max-height:260px;overflow:auto}\n.footer-space{height:4px}\n</style>\n</head>\n<body>\n<div class=\"wrap\" id=\"app\">\n  <div class=\"tabs\" id=\"tabs\"></div>\n  <div id=\"view\"><div class=\"muted\">\u062f\u0631 \u062d\u0627\u0644 \u0628\u0627\u0631\u06af\u0630\u0627\u0631\u06cc...</div></div>\n</div>\n<div class=\"toast\" id=\"toast\"></div>\n\n<script nonce=\"__NONCE__\">\nconst tg = window.Telegram && window.Telegram.WebApp;\ntry { tg && tg.ready(); tg && tg.expand(); } catch(e) {}\nfunction applyTheme(){\n  if (!tg) return;\n  document.documentElement.style.setProperty('color-scheme', tg.colorScheme || 'light');\n}\napplyTheme();\ntry { tg && tg.onEvent('themeChanged', applyTheme); } catch(e) {}\n\nconst initData = (tg && tg.initData) || \"\";\nconst ROLE_META = {\n  vision: {emoji:\"\ud83d\udc41\", label:\"\u0628\u06cc\u0646\u0627\", hint:\"\u0686\u0634\u0645 \u0645\u062f\u0644 \u0627\u0635\u0644\u06cc \u0628\u0631\u0627\u06cc \u0639\u06a9\u0633 \u0648 \u0627\u0633\u06a9\u0631\u06cc\u0646\u200c\u0634\u0627\u062a\"},\n  image: {emoji:\"\ud83c\udfa8\", label:\"\u062a\u0635\u0648\u06cc\u0631\u0633\u0627\u0632\", hint:\"\u0633\u0627\u062e\u062a \u0639\u06a9\u0633\"},\n  stt: {emoji:\"\ud83c\udfa4\", label:\"\u0634\u0646\u0648\u0627\", hint:\"\u062a\u0628\u062f\u06cc\u0644 \u0648\u06cc\u0633 \u0628\u0647 \u0645\u062a\u0646\"},\n  reviewer: {emoji:\"\ud83d\udd0d\", label:\"\u062f\u0627\u0648\u0631\", hint:\"\u0646\u0638\u0631 \u062f\u0648\u0645 \u0628\u0631\u0627\u06cc \u06a9\u062f\"}\n};\nconst TABS = [\n  [\"state\",\"\u0648\u0636\u0639\u06cc\u062a\"], [\"models\",\"\u0645\u062f\u0644\u200c\u0647\u0627\"], [\"team\",\"\u062a\u06cc\u0645\"], [\"combos\",\"\u06a9\u0645\u0628\u0648\"],\n  [\"usage\",\"\u0645\u0635\u0631\u0641\"], [\"memory\",\"\u062d\u0627\u0641\u0638\u0647\"], [\"skills\",\"\u0627\u0633\u06a9\u06cc\u0644\"], [\"services\",\"\u0633\u0631\u0648\u06cc\u0633\u200c\u0647\u0627\"], [\"settings\",\"\u062a\u0646\u0638\u06cc\u0645\u0627\u062a\"]\n];\n\nlet toastTimer;\nfunction toast(msg){\n  const el = document.getElementById('toast');\n  el.textContent = msg; el.classList.add('show');\n  clearTimeout(toastTimer);\n  toastTimer = setTimeout(()=>el.classList.remove('show'), 2600);\n  try { tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred('success'); } catch(e){}\n}\nfunction err(msg){\n  const el = document.getElementById('toast');\n  el.textContent = \"\u26a0\ufe0f \" + msg; el.classList.add('show');\n  clearTimeout(toastTimer);\n  toastTimer = setTimeout(()=>el.classList.remove('show'), 4000);\n  try { tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred('error'); } catch(e){}\n}\nfunction esc(s){ return String(s==null?\"\":s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c])); }\nfunction timeAgo(ts){\n  if(!ts) return \"\";\n  const s = Math.max(0, Math.round((Date.now()-ts)/1000));\n  if (s<60) return \"\u0686\u0646\u062f \u0644\u062d\u0638\u0647 \u067e\u06cc\u0634\";\n  if (s<3600) return Math.round(s/60)+\" \u062f\u0642\u06cc\u0642\u0647 \u067e\u06cc\u0634\";\n  if (s<86400) return Math.round(s/3600)+\" \u0633\u0627\u0639\u062a \u067e\u06cc\u0634\";\n  return Math.round(s/86400)+\" \u0631\u0648\u0632 \u067e\u06cc\u0634\";\n}\nfunction shortKey(k, n){ n = n||40; return k.length>n ? k.slice(0, n*0.55|0)+\"\u2026\"+k.slice(-Math.floor(n*0.4)) : k; }\n\nasync function api(method, path, body){\n  const headers = {\"X-Tg-Init\": initData};\n  if (body !== undefined) headers[\"Content-Type\"] = \"application/json\";\n  let res;\n  try {\n    res = await fetch(path, {method, headers, body: body!==undefined ? JSON.stringify(body) : undefined});\n  } catch(e){ throw new Error(\"\u0627\u062a\u0635\u0627\u0644 \u0628\u0631\u0642\u0631\u0627\u0631 \u0646\u0634\u062f.\"); }\n  let data = null;\n  try { data = await res.json(); } catch(e) {}\n  if (!res.ok) throw new Error((data && data.error) || (\"HTTP \" + res.status));\n  return data;\n}\n\nlet currentTab = \"state\";\nlet cache = {};\n\nfunction renderTabs(){\n  const el = document.getElementById('tabs');\n  el.innerHTML = TABS.map(([k,l]) => `<div class=\"tab ${k===currentTab?'active':''}\" data-tab=\"${k}\">${l}</div>`).join(\"\");\n  el.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.tab));\n}\nfunction switchTab(k){\n  currentTab = k;\n  renderTabs();\n  try { tg && tg.HapticFeedback && tg.HapticFeedback.selectionChanged(); } catch(e){}\n  load();\n}\n\nfunction setView(html){ document.getElementById('view').innerHTML = html; }\nfunction skeleton(){ setView('<div class=\"card\">'+Array(4).fill('<div class=\"skel\"></div>').join(\"\")+'</div>'); }\n\nasync function load(){\n  skeleton();\n  try {\n    if (currentTab === \"state\") return renderState(await api(\"GET\",\"/api/state\"));\n    if (currentTab === \"models\") return renderModels();\n    if (currentTab === \"team\") return renderTeam();\n    if (currentTab === \"combos\") return renderCombos();\n    if (currentTab === \"usage\") return renderUsage();\n    if (currentTab === \"memory\") return renderMemory();\n    if (currentTab === \"skills\") return renderSkills();\n    if (currentTab === \"services\") return renderServices();\n    if (currentTab === \"settings\") return renderSettings();\n  } catch(e){\n    setView(`<div class=\"card\"><div class=\"err\">\u062e\u0637\u0627: ${esc(e.message)}</div><button class=\"btn\" id=\"retry\">\u062a\u0644\u0627\u0634 \u062f\u0648\u0628\u0627\u0631\u0647</button></div>`);\n    document.getElementById('retry').onclick = load;\n  }\n}\n\n// ---------------- \u0648\u0636\u0639\u06cc\u062a ----------------\nfunction renderState(s){\n  cache.state = s;\n  const chip = (ok, onLabel, offLabel) => `<span class=\"chip ${ok?'ok':''}\">${ok?onLabel:offLabel}</span>`;\n  const providers = s.providers.map(p => `\n    <div class=\"list-item\">\n      <div><b>${esc(p.name)}</b><div class=\"small\">${p.chat} \u0645\u062f\u0644 \u0686\u062a\u060c ${p.free} \u0631\u0627\u06cc\u06af\u0627\u0646${p.cooling?`\u060c ${p.cooling} \u062f\u0631 \u0627\u0633\u062a\u0631\u0627\u062d\u062a`:\"\"}</div></div>\n      ${p.authFail ? '<span class=\"chip danger\">\u26a0\ufe0f \u06a9\u0644\u06cc\u062f</span>' : '<span class=\"chip ok\">\u0641\u0639\u0627\u0644</span>'}\n    </div>`).join(\"\") || '<div class=\"small\">\u0633\u0631\u0648\u06cc\u0633\u06cc \u0627\u0636\u0627\u0641\u0647 \u0646\u0634\u062f\u0647.</div>';\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0648\u0636\u0639\u06cc\u062a \u06a9\u0644\u06cc</b></div>\n      <div class=\"row\"><span class=\"sub\">\u062a\u0644\u06af\u0631\u0627\u0645</span>${chip(true,\"\u0645\u062a\u0635\u0644\",\"\u2014\")}</div>\n      <div class=\"row\"><span class=\"sub\">\u06af\u0627\u0648\u0635\u0646\u062f\u0648\u0642 \u062a\u0648\u06a9\u0646\u200c\u0647\u0627</span>${chip(s.flags.vault,\"\u0622\u0645\u0627\u062f\u0647\",\"VAULT_KEY \u0646\u06cc\u0633\u062a\")}</div>\n      <div class=\"row\"><span class=\"sub\">\u0633\u0631\u0648\u0631 \u0627\u062c\u0631\u0627\u06cc \u06a9\u062f</span>${chip(s.flags.exec,\"\u0645\u062a\u0635\u0644\",\"\u062a\u0646\u0638\u06cc\u0645 \u0646\u0634\u062f\u0647\")}</div>\n      <div class=\"row\"><span class=\"sub\">\u0645\u0631\u0648\u0631\u06af\u0631 (\u06a9\u0644\u0648\u062f\u0641\u0644\u0631)</span>${chip(s.flags.browse,\"\u0645\u062a\u0635\u0644\",\"\u062a\u0646\u0638\u06cc\u0645 \u0646\u0634\u062f\u0647\")}</div>\n      <div class=\"row\"><span class=\"sub\">\u0628\u06a9\u0627\u067e \u06af\u06cc\u062a\u200c\u0647\u0627\u0628</span>${chip(s.flags.github,\"\u0641\u0639\u0627\u0644\",\"\u062a\u0646\u0638\u06cc\u0645 \u0646\u0634\u062f\u0647\")}</div>\n      <div class=\"row\"><span class=\"sub\">\u0633\u0627\u062e\u062a \u062a\u0635\u0648\u06cc\u0631 \u0631\u0627\u06cc\u06af\u0627\u0646 (FLUX)</span>${chip(s.flags.cfImage,\"\u062f\u0631 \u062f\u0633\u062a\u0631\u0633\",\"\u0646\u06cc\u0627\u0632 \u0628\u0647 \u0627\u062a\u0635\u0627\u0644 \u06a9\u0644\u0648\u062f\u0641\u0644\u0631\")}</div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0645\u062f\u0644 \u0627\u0635\u0644\u06cc</b></div>\n      <div class=\"sub\">${s.mode==='auto' ? `\ud83d\udea6 \u062e\u0648\u062f\u06a9\u0627\u0631 \u2014 \u0647\u0645\u200c\u0632\u0645\u0627\u0646\u06cc ${s.race} \u0645\u062f\u0644` : s.mode==='pin' ? `\ud83d\udccc \u062b\u0627\u0628\u062a: <code class=\"kv\">${esc(shortKey(s.pin,60))}</code>` : `\u2699\ufe0f \u0645\u062a\u063a\u06cc\u0631\u0647\u0627\u06cc \u0645\u062d\u06cc\u0637\u06cc${s.envModel?` (${esc(s.envModel)})`:''}`}</div>\n      ${providers}\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0622\u0645\u0627\u0631 \u0627\u0645\u0631\u0648\u0632</b></div>\n      <div class=\"grid2\">\n        <div><div class=\"small\">\u062f\u0631\u062e\u0648\u0627\u0633\u062a</div><b>${s.today.reqs}</b></div>\n        <div><div class=\"small\">\u0645\u0648\u0641\u0642 / \u062e\u0637\u0627</div><b>${s.today.ok} / ${s.today.fail}</b></div>\n        <div><div class=\"small\">\u062a\u0648\u06a9\u0646</div><b>${s.today.tokens}</b></div>\n        <div><div class=\"small\">\u062d\u0627\u0641\u0638\u0647 / \u0627\u0633\u06a9\u06cc\u0644</div><b>${s.counts.memories} / ${s.counts.skills}</b></div>\n      </div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0627\u062a\u0635\u0627\u0644 \u062a\u0644\u06af\u0631\u0627\u0645</b></div>\n      <div class=\"sub\" id=\"tg-info\">\u062f\u0631 \u062d\u0627\u0644 \u0628\u0631\u0631\u0633\u06cc...</div>\n      <div class=\"btn-row\" style=\"margin-top:8px\">\n        <button class=\"btn\" id=\"tg-check\">\u0628\u0631\u0631\u0633\u06cc \u0648\u0628\u200c\u0647\u0648\u06a9</button>\n        <button class=\"btn primary\" id=\"tg-fix\">\u062a\u0646\u0638\u06cc\u0645 \u062e\u0648\u062f\u06a9\u0627\u0631 \u0648\u0628\u200c\u0647\u0648\u06a9</button>\n      </div>\n    </div>\n  `);\n  checkTelegram();\n  document.getElementById('tg-check').onclick = checkTelegram;\n  document.getElementById('tg-fix').onclick = async () => {\n    try { await api(\"POST\",\"/api/telegram/webhook\",{}); toast(\"\u0648\u0628\u200c\u0647\u0648\u06a9 \u062a\u0646\u0638\u06cc\u0645 \u0634\u062f.\"); checkTelegram(); }\n    catch(e){ err(e.message); }\n  };\n}\nasync function checkTelegram(){\n  const el = document.getElementById('tg-info');\n  if (!el) return;\n  try {\n    const r = await api(\"GET\",\"/api/telegram\");\n    const ok = r.info && r.info.url === r.expected;\n    el.innerHTML = ok ? '\u2705 \u0648\u0628\u200c\u0647\u0648\u06a9 \u062f\u0631\u0633\u062a \u062a\u0646\u0638\u06cc\u0645 \u0634\u062f\u0647.' :\n      `\u26a0\ufe0f \u0648\u0628\u200c\u0647\u0648\u06a9 \u0631\u0648\u06cc <code class=\"kv\">${esc((r.info&&r.info.url)||\"(\u062e\u0627\u0644\u06cc)\")}</code> \u0627\u0633\u062a\u060c \u0628\u0627\u06cc\u062f <code class=\"kv\">${esc(r.expected)}</code> \u0628\u0627\u0634\u062f.`;\n  } catch(e){ el.textContent = \"\u062e\u0637\u0627: \" + e.message; }\n}\n\n// ---------------- \u0645\u062f\u0644\u200c\u0647\u0627 ----------------\nasync function renderModels(){\n  const [state, models] = await Promise.all([api(\"GET\",\"/api/state\"), api(\"GET\",\"/api/models?free=1\")]);\n  cache.state = state;\n  renderModelsView(state, models);\n}\nfunction renderModelsView(state, models){\n  const list = models.items || [];\n  const rows = list.slice(0,60).map(m => `\n    <div class=\"list-item\">\n      <div>\n        <b>${m.key===state.pin && state.mode==='pin' ? '\u2705 ' : ''}${esc(shortKey(m.key))}</b>\n        <div class=\"small\">${m.vision?'\ud83d\udc41 ':''}${m.cooling?'\u23f8 \u062f\u0631 \u0627\u0633\u062a\u0631\u0627\u062d\u062a':''}</div>\n      </div>\n      <button class=\"btn pin-btn\" data-key=\"${esc(m.key)}\">\u0627\u0646\u062a\u062e\u0627\u0628</button>\n    </div>`).join(\"\") || '<div class=\"small\">\u0645\u062f\u0644\u06cc \u0646\u06cc\u0633\u062a. \u0627\u0648\u0644 \u06cc\u06a9 \u06a9\u0644\u06cc\u062f \u0627\u0636\u0627\u0641\u0647 \u06a9\u0646.</div>';\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u062d\u0627\u0644\u062a</b></div>\n      <div class=\"btn-row\">\n        <button class=\"btn ${state.mode==='auto'?'primary':''}\" id=\"m-auto\">\ud83d\udea6 \u062e\u0648\u062f\u06a9\u0627\u0631</button>\n        <button class=\"btn ${state.mode==='env'?'primary':''}\" id=\"m-env\">\u2699\ufe0f \u0645\u062a\u063a\u06cc\u0631\u0647\u0627</button>\n      </div>\n      <label>\u0647\u0645\u200c\u0632\u0645\u0627\u0646\u06cc (\u0686\u0646\u062f \u0645\u062f\u0644 \u0631\u0627\u06cc\u06af\u0627\u0646 \u0628\u0627 \u0647\u0645 \u0627\u0645\u062a\u062d\u0627\u0646 \u0634\u0648\u0646\u062f)</label>\n      <div class=\"btn-row\">${[1,2,3,4].map(n=>`<button class=\"btn race-btn ${state.race===n?'primary':''}\" data-n=\"${n}\">${n}</button>`).join(\"\")}</div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0627\u0641\u0632\u0648\u062f\u0646 \u06a9\u0644\u06cc\u062f \u0633\u0631\u0648\u06cc\u0633</b></div>\n      <label>\u0633\u0631\u0648\u06cc\u0633</label>\n      <select id=\"p-name\">\n        <option value=\"openrouter\">OpenRouter</option>\n        <option value=\"groq\">Groq</option>\n        <option value=\"gemini\">Gemini</option>\n        <option value=\"cerebras\">Cerebras</option>\n        <option value=\"mistral\">Mistral</option>\n        <option value=\"tokenharbor\">TokenHarbor</option>\n        <option value=\"custom\">\u062f\u06cc\u06af\u0631 (\u0622\u062f\u0631\u0633 \u062f\u0633\u062a\u06cc)</option>\n      </select>\n      <div id=\"p-base-wrap\" style=\"display:none\"><label>\u0622\u062f\u0631\u0633 \u067e\u0627\u06cc\u0647 (\u2026/v1)</label><input id=\"p-base\" placeholder=\"https://api.example.com/v1\"></div>\n      <label>\u06a9\u0644\u06cc\u062f API</label>\n      <input id=\"p-key\" type=\"password\" placeholder=\"\u06a9\u0644\u06cc\u062f \u0633\u0631\u0648\u06cc\u0633\">\n      <button class=\"btn primary block\" id=\"p-add\" style=\"margin-top:10px\">\u0627\u0641\u0632\u0648\u062f\u0646 \u0648 \u06a9\u0634\u0641 \u0645\u062f\u0644\u200c\u0647\u0627</button>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0633\u0631\u0648\u06cc\u0633\u200c\u0647\u0627\u06cc \u0645\u062a\u0635\u0644</b><span class=\"gear\" id=\"refresh-all\">\ud83d\udd04 \u0628\u0647\u200c\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06cc \u0647\u0645\u0647</span></div>\n      ${state.providers.map(p=>`\n        <div class=\"list-item\">\n          <div><b>${esc(p.name)}</b><div class=\"small\">${p.chat} \u0645\u062f\u0644\u060c ${p.free} \u0631\u0627\u06cc\u06af\u0627\u0646</div></div>\n          <button class=\"btn danger del-prov\" data-name=\"${esc(p.name)}\">\u062d\u0630\u0641</button>\n        </div>`).join(\"\") || '<div class=\"small\">\u0647\u0646\u0648\u0632 \u0686\u06cc\u0632\u06cc \u0627\u0636\u0627\u0641\u0647 \u0646\u0634\u062f\u0647.</div>'}\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\ud83d\udd2c \u062a\u0633\u062a \u0632\u0646\u062f\u0647</b></div>\n      <button class=\"btn block\" id=\"run-test\">\u062a\u0633\u062a \u0647\u0645\u0647\u200c\u06cc \u0645\u062f\u0644\u200c\u0647\u0627\u06cc \u0628\u0631\u062a\u0631</button>\n      <div class=\"pre\" id=\"test-out\" style=\"display:none;margin-top:8px\"></div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0627\u0646\u062a\u062e\u0627\u0628 \u0645\u062f\u0644 \u062b\u0627\u0628\u062a</b></div>\n      ${rows}\n    </div>\n  `);\n  document.getElementById('p-name').onchange = (e) => {\n    document.getElementById('p-base-wrap').style.display = e.target.value==='custom' ? 'block' : 'none';\n  };\n  document.getElementById('m-auto').onclick = async () => { try{ await api(\"POST\",\"/api/mode\",{mode:\"auto\"}); toast(\"\u062d\u0627\u0644\u062a \u062e\u0648\u062f\u06a9\u0627\u0631\"); renderModels(); }catch(e){err(e.message);} };\n  document.getElementById('m-env').onclick = async () => { try{ await api(\"POST\",\"/api/mode\",{mode:\"env\"}); toast(\"\u0645\u062a\u063a\u06cc\u0631\u0647\u0627\u06cc \u0645\u062d\u06cc\u0637\u06cc\"); renderModels(); }catch(e){err(e.message);} };\n  document.querySelectorAll('.race-btn').forEach(b => b.onclick = async () => {\n    try { await api(\"POST\",\"/api/mode\",{mode:state.mode==='env'?'auto':state.mode, race:+b.dataset.n}); toast(\"\u0647\u0645\u200c\u0632\u0645\u0627\u0646\u06cc: \"+b.dataset.n); renderModels(); } catch(e){ err(e.message); }\n  });\n  document.getElementById('p-add').onclick = async () => {\n    const name = document.getElementById('p-name').value;\n    const key = document.getElementById('p-key').value.trim();\n    const base = document.getElementById('p-base').value.trim();\n    if (!key) return err(\"\u06a9\u0644\u06cc\u062f \u0631\u0627 \u0648\u0627\u0631\u062f \u06a9\u0646.\");\n    const btn = document.getElementById('p-add'); btn.disabled = true; btn.textContent = \"\u062f\u0631 \u062d\u0627\u0644 \u06a9\u0634\u0641 \u0645\u062f\u0644\u200c\u0647\u0627...\";\n    try {\n      const r = await api(\"POST\",\"/api/provider\",{name, key, base});\n      toast(`${r.total} \u0645\u062f\u0644\u060c ${r.free} \u0631\u0627\u06cc\u06af\u0627\u0646 \u067e\u06cc\u062f\u0627 \u0634\u062f`);\n      document.getElementById('p-key').value = \"\";\n      renderModels();\n    } catch(e){ err(e.message); btn.disabled=false; btn.textContent=\"\u0627\u0641\u0632\u0648\u062f\u0646 \u0648 \u06a9\u0634\u0641 \u0645\u062f\u0644\u200c\u0647\u0627\"; }\n  };\n  document.querySelectorAll('.del-prov').forEach(b => b.onclick = async () => {\n    if (!confirm(`\u062d\u0630\u0641 ${b.dataset.name}\u061f`)) return;\n    try { await api(\"DELETE\",\"/api/provider/\"+b.dataset.name); toast(\"\u062d\u0630\u0641 \u0634\u062f\"); renderModels(); } catch(e){ err(e.message); }\n  });\n  document.getElementById('refresh-all').onclick = async () => {\n    try { await api(\"POST\",\"/api/provider/refresh\",{}); toast(\"\u0628\u0647\u200c\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06cc \u0634\u062f\"); renderModels(); } catch(e){ err(e.message); }\n  };\n  document.querySelectorAll('.pin-btn').forEach(b => b.onclick = async () => {\n    try { await api(\"POST\",\"/api/mode\",{mode:\"pin\", pin:b.dataset.key}); toast(\"\u0645\u062f\u0644 \u062b\u0627\u0628\u062a \u0634\u062f\"); renderModels(); } catch(e){ err(e.message); }\n  });\n  document.getElementById('run-test').onclick = async (e) => {\n    e.target.disabled = true; e.target.textContent = \"\u062f\u0631 \u062d\u0627\u0644 \u062a\u0633\u062a...\";\n    try {\n      const r = await api(\"POST\",\"/api/test\",{});\n      const out = document.getElementById('test-out');\n      out.style.display = 'block'; out.textContent = r.text;\n    } catch(err_){ err(err_.message); }\n    e.target.disabled = false; e.target.textContent = \"\u062a\u0633\u062a \u0647\u0645\u0647\u200c\u06cc \u0645\u062f\u0644\u200c\u0647\u0627\u06cc \u0628\u0631\u062a\u0631\";\n  };\n}\n\n// ---------------- \u062a\u06cc\u0645 ----------------\nasync function renderTeam(){\n  const state = await api(\"GET\",\"/api/state\");\n  cache.state = state;\n  const rolesHtml = Object.keys(ROLE_META).map(r => {\n    const m = ROLE_META[r], val = state.roles[r];\n    return `\n    <div class=\"card\">\n      <div class=\"hdr\"><b>${m.emoji} ${m.label}</b></div>\n      <div class=\"sub\">${m.hint}</div>\n      <div class=\"row\" style=\"margin-top:8px\">\n        <code class=\"kv\">${val ? esc(shortKey(val,46)) : (r==='image'&&state.flags.cfImage ? '\u067e\u06cc\u0634\u200c\u0641\u0631\u0636: FLUX \u0631\u0627\u06cc\u06af\u0627\u0646' : r==='stt' ? '\u062e\u0648\u062f\u06a9\u0627\u0631 (Whisper)' : '\u2014')}</code>\n        <div class=\"btn-row\">\n          <button class=\"btn pick-role\" data-role=\"${r}\">\u0627\u0646\u062a\u062e\u0627\u0628</button>\n          ${val ? `<button class=\"btn danger clear-role\" data-role=\"${r}\">\u067e\u0627\u06a9</button>` : ''}\n        </div>\n      </div>\n    </div>`;\n  }).join(\"\");\n  setView(`\n    <div class=\"card\"><div class=\"sub\">\u0645\u062f\u0644 \u0627\u0635\u0644\u06cc (\ud83e\udde0) \u062e\u0648\u062f\u0634 \u06a9\u062f\u0646\u0648\u06cc\u0633\u06cc \u0645\u06cc\u200c\u06a9\u0646\u062f\u061b \u0647\u0645\u06a9\u0627\u0631\u0627\u0646\u0634 \u0628\u0631\u0627\u06cc\u0634 \u00ab\u0686\u0634\u0645\u00bb\u060c \u00ab\u06af\u0648\u0634\u00bb \u0648 \u00ab\u062f\u0633\u062a\u00bb \u0645\u06cc\u200c\u0634\u0648\u0646\u062f.</div></div>\n    ${rolesHtml}\n  `);\n  document.querySelectorAll('.pick-role').forEach(b => b.onclick = () => openRolePicker(b.dataset.role, state));\n  document.querySelectorAll('.clear-role').forEach(b => b.onclick = async () => {\n    try { await api(\"POST\",\"/api/role\",{role:b.dataset.role, key:\"\"}); toast(\"\u067e\u0627\u06a9 \u0634\u062f\"); renderTeam(); } catch(e){ err(e.message); }\n  });\n}\nasync function openRolePicker(role, state){\n  const type = role==='image' ? 'g' : role==='stt' ? 's' : 'c';\n  skeleton();\n  let models;\n  try { models = await api(\"GET\", `/api/models?type=${type}&free=1${role==='vision'?'&vision=1':''}`); }\n  catch(e){ err(e.message); return renderTeam(); }\n  const items = models.items || [];\n  const pseudo = (role==='image' && state.flags.cfImage) ? [{key:\"cf/@cf/black-forest-labs/flux-1-schnell\", vision:false}] : [];\n  const all = [...pseudo, ...items];\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>${ROLE_META[role].emoji} \u0627\u0646\u062a\u062e\u0627\u0628 \u0628\u0631\u0627\u06cc \u00ab${ROLE_META[role].label}\u00bb</b></div>\n      ${all.map(m=>`<div class=\"list-item\"><div><b>${esc(shortKey(m.key,46))}</b>${m.vision?' <span class=\"small\">\ud83d\udc41</span>':''}</div><button class=\"btn r-pick\" data-key=\"${esc(m.key)}\">\u0627\u0646\u062a\u062e\u0627\u0628</button></div>`).join(\"\") || '<div class=\"small\">\u0645\u062f\u0644\u06cc \u0628\u0631\u0627\u06cc \u0627\u06cc\u0646 \u0646\u0642\u0634 \u067e\u06cc\u062f\u0627 \u0646\u0634\u062f.</div>'}\n      <button class=\"btn block\" id=\"back\" style=\"margin-top:10px\">\u0628\u0627\u0632\u06af\u0634\u062a</button>\n    </div>\n  `);\n  document.getElementById('back').onclick = renderTeam;\n  document.querySelectorAll('.r-pick').forEach(b => b.onclick = async () => {\n    try { await api(\"POST\",\"/api/role\",{role, key:b.dataset.key}); toast(\"\u062b\u0628\u062a \u0634\u062f\"); renderTeam(); } catch(e){ err(e.message); }\n  });\n}\n\n// ---------------- \u06a9\u0645\u0628\u0648 ----------------\nasync function renderCombos(){\n  const [state, combosR] = await Promise.all([api(\"GET\",\"/api/state\"), api(\"GET\",\"/api/combos\")]);\n  const combos = combosR.items || {};\n  const names = Object.keys(combos);\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u062a\u0631\u06a9\u06cc\u0628 \u0641\u0639\u0644\u06cc \u0631\u0627 \u0630\u062e\u06cc\u0631\u0647 \u06a9\u0646</b></div>\n      <div class=\"sub\">\u062d\u0627\u0644\u062a \u0645\u062f\u0644 \u0627\u0635\u0644\u06cc + \u062a\u06cc\u0645 \u0641\u0639\u0644\u06cc \u0628\u0647\u200c\u0639\u0646\u0648\u0627\u0646 \u06cc\u06a9 \u00ab\u06a9\u0645\u0628\u0648\u00bb \u0630\u062e\u06cc\u0631\u0647 \u0645\u06cc\u200c\u0634\u0648\u062f \u062a\u0627 \u0628\u0639\u062f\u0627\u064b \u0628\u0627 \u06cc\u06a9 \u0644\u0645\u0633 \u0641\u0639\u0627\u0644\u0634 \u06a9\u0646\u06cc.</div>\n      <input id=\"combo-name\" placeholder=\"\u0627\u0633\u0645 \u06a9\u0645\u0628\u0648 (\u0645\u062b\u0644\u0627\u064b \u00ab\u0628\u0631\u0627\u06cc \u06a9\u062f\u0646\u0648\u06cc\u0633\u06cc\u00bb)\" style=\"margin-top:8px\">\n      <button class=\"btn primary block\" id=\"combo-save\" style=\"margin-top:8px\">\u0630\u062e\u06cc\u0631\u0647</button>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u06a9\u0645\u0628\u0648\u0647\u0627\u06cc \u0630\u062e\u06cc\u0631\u0647\u200c\u0634\u062f\u0647</b></div>\n      ${names.length ? names.map(n=>`\n        <div class=\"list-item\">\n          <div><b>${esc(n)}</b><div class=\"small\">${combos[n].mode==='pin'?'\ud83d\udccc ':'\ud83d\udea6 '}${esc(shortKey(combos[n].pin||'',30))}</div></div>\n          <div class=\"btn-row\">\n            <button class=\"btn primary apply-combo\" data-n=\"${esc(n)}\">\u0641\u0639\u0627\u0644\u200c\u0633\u0627\u0632\u06cc</button>\n            <button class=\"btn danger del-combo\" data-n=\"${esc(n)}\">\u062d\u0630\u0641</button>\n          </div>\n        </div>`).join(\"\") : '<div class=\"small\">\u0647\u0646\u0648\u0632 \u06a9\u0645\u0628\u0648\u06cc\u06cc \u0646\u0633\u0627\u062e\u062a\u0647\u200c\u0627\u06cc.</div>'}\n    </div>\n  `);\n  document.getElementById('combo-save').onclick = async () => {\n    const name = document.getElementById('combo-name').value.trim();\n    if (!name) return err(\"\u0627\u0633\u0645 \u0631\u0627 \u0628\u0646\u0648\u06cc\u0633.\");\n    try { await api(\"POST\",\"/api/combos\",{name}); toast(\"\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\"); renderCombos(); } catch(e){ err(e.message); }\n  };\n  document.querySelectorAll('.apply-combo').forEach(b => b.onclick = async () => {\n    try { await api(\"POST\",\"/api/combos/apply\",{name:b.dataset.n}); toast(\"\u06a9\u0645\u0628\u0648 \u00ab\"+b.dataset.n+\"\u00bb \u0641\u0639\u0627\u0644 \u0634\u062f\"); } catch(e){ err(e.message); }\n  });\n  document.querySelectorAll('.del-combo').forEach(b => b.onclick = async () => {\n    if (!confirm(\"\u062d\u0630\u0641 \u0627\u06cc\u0646 \u06a9\u0645\u0628\u0648\u061f\")) return;\n    try { await api(\"DELETE\",\"/api/combos/\"+encodeURIComponent(b.dataset.n)); toast(\"\u062d\u0630\u0641 \u0634\u062f\"); renderCombos(); } catch(e){ err(e.message); }\n  });\n}\n\n// ---------------- \u0645\u0635\u0631\u0641 ----------------\nasync function renderUsage(){\n  const u = await api(\"GET\",\"/api/usage?days=7\");\n  const max = Math.max(1, ...u.byDay.map(d=>d.reqs));\n  const days = [];\n  for (let i=6;i>=0;i--){ const d=new Date(Date.now()-i*86400000).toISOString().slice(0,10); days.push(u.byDay.find(x=>x.day===d) || {day:d,reqs:0}); }\n  const ROLE_EMOJI = {main:\"\ud83e\udde0\",vision:\"\ud83d\udc41\",image:\"\ud83c\udfa8\",stt:\"\ud83c\udfa4\",reviewer:\"\ud83d\udd0d\"};\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u06f7 \u0631\u0648\u0632 \u0627\u062e\u06cc\u0631</b></div>\n      <div class=\"spark\">${days.map(d=>`<div style=\"height:${Math.max(4,d.reqs/max*40)}px\" title=\"${d.day}: ${d.reqs}\"></div>`).join(\"\")}</div>\n      <div class=\"small\" style=\"display:flex;justify-content:space-between;margin-top:4px\">\n        <span>${days[0].day.slice(5)}</span><span>${days[days.length-1].day.slice(5)}</span>\n      </div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0628\u0647 \u062a\u0641\u06a9\u06cc\u06a9 \u0645\u062f\u0644</b></div>\n      ${u.byModel.length ? u.byModel.map(m=>`\n        <div class=\"list-item\">\n          <div><b>${ROLE_EMOJI[m.role]||'\u2022'} ${esc(shortKey(m.model,36))}</b><div class=\"small\">${m.reqs} \u062f\u0631\u062e\u0648\u0627\u0633\u062a\u060c ${m.fail} \u062e\u0637\u0627${m.ptok+m.ctok?` | ${m.ptok+m.ctok} \u062a\u0648\u06a9\u0646`:''}</div></div>\n        </div>`).join(\"\") : '<div class=\"small\">\u0645\u0635\u0631\u0641\u06cc \u062b\u0628\u062a \u0646\u0634\u062f\u0647.</div>'}\n    </div>\n  `);\n}\n\n// ---------------- \u062d\u0627\u0641\u0638\u0647 ----------------\nasync function renderMemory(){\n  const r = await api(\"GET\",\"/api/memories\");\n  setView(`\n    <div class=\"card\">\n      <textarea id=\"mem-new\" placeholder=\"\u062d\u0627\u0641\u0638\u0647\u200c\u06cc \u062c\u062f\u06cc\u062f...\"></textarea>\n      <button class=\"btn primary block\" id=\"mem-add\" style=\"margin-top:8px\">\u0627\u0641\u0632\u0648\u062f\u0646</button>\n    </div>\n    <div class=\"card\">\n      ${r.items.length ? r.items.map(m=>`\n        <div class=\"list-item\">\n          <div style=\"flex:1\">${esc(m.content)}</div>\n          <button class=\"btn danger del-mem\" data-id=\"${m.id}\">\u062d\u0630\u0641</button>\n        </div>`).join(\"\") : '<div class=\"small\">\u062d\u0627\u0641\u0638\u0647 \u062e\u0627\u0644\u06cc \u0627\u0633\u062a.</div>'}\n    </div>\n  `);\n  document.getElementById('mem-add').onclick = async () => {\n    const v = document.getElementById('mem-new').value.trim();\n    if (!v) return;\n    try { await api(\"POST\",\"/api/memories\",{content:v}); toast(\"\u0627\u0636\u0627\u0641\u0647 \u0634\u062f\"); renderMemory(); } catch(e){ err(e.message); }\n  };\n  document.querySelectorAll('.del-mem').forEach(b => b.onclick = async () => {\n    try { await api(\"DELETE\",\"/api/memories/\"+b.dataset.id); renderMemory(); } catch(e){ err(e.message); }\n  });\n}\n\n// ---------------- \u0627\u0633\u06a9\u06cc\u0644\u200c\u0647\u0627 ----------------\nasync function renderSkills(){\n  const r = await api(\"GET\",\"/api/skills\");\n  setView(`\n    <div class=\"card\">\n      <label>\u0646\u0627\u0645 \u0627\u0633\u06a9\u06cc\u0644</label><input id=\"sk-name\" placeholder=\"\u0645\u062b\u0644\u0627\u064b \u067e\u0627\u0633\u062e \u06a9\u0648\u062a\u0627\u0647\">\n      <label>\u062f\u0633\u062a\u0648\u0631\u0627\u0644\u0639\u0645\u0644</label><textarea id=\"sk-ins\" placeholder=\"\u0647\u0645\u06cc\u0634\u0647 \u067e\u0627\u0633\u062e\u200c\u0647\u0627 \u0631\u0627 \u06a9\u0648\u062a\u0627\u0647 \u0648 \u0628\u0627 \u0628\u0648\u0644\u062a \u0628\u0646\u0648\u06cc\u0633\"></textarea>\n      <button class=\"btn primary block\" id=\"sk-add\" style=\"margin-top:8px\">\u0630\u062e\u06cc\u0631\u0647</button>\n    </div>\n    <div class=\"card\">\n      ${r.items.length ? r.items.map(s=>`\n        <div class=\"list-item\">\n          <div style=\"flex:1\"><b>${esc(s.name)}</b><div class=\"small\">${esc(s.instructions.slice(0,80))}${s.instructions.length>80?'\u2026':''}</div></div>\n          <button class=\"btn danger del-sk\" data-n=\"${esc(s.name)}\">\u062d\u0630\u0641</button>\n        </div>`).join(\"\") : '<div class=\"small\">\u0627\u0633\u06a9\u06cc\u0644\u06cc \u0646\u06cc\u0633\u062a.</div>'}\n    </div>\n  `);\n  document.getElementById('sk-add').onclick = async () => {\n    const name = document.getElementById('sk-name').value.trim();\n    const instructions = document.getElementById('sk-ins').value.trim();\n    if (!name || !instructions) return err(\"\u0647\u0631 \u062f\u0648 \u0641\u06cc\u0644\u062f \u0644\u0627\u0632\u0645 \u0627\u0633\u062a.\");\n    try { await api(\"POST\",\"/api/skills\",{name, instructions}); toast(\"\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\"); renderSkills(); } catch(e){ err(e.message); }\n  };\n  document.querySelectorAll('.del-sk').forEach(b => b.onclick = async () => {\n    try { await api(\"DELETE\",\"/api/skills/\"+encodeURIComponent(b.dataset.n)); renderSkills(); } catch(e){ err(e.message); }\n  });\n}\n\n// ---------------- \u0633\u0631\u0648\u06cc\u0633\u200c\u0647\u0627 (\u0627\u062a\u0635\u0627\u0644\u200c\u0647\u0627) ----------------\nasync function renderServices(){\n  const r = await api(\"GET\",\"/api/services\");\n  setView(`\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0627\u062a\u0635\u0627\u0644 \u0633\u0631\u0648\u06cc\u0633 \u062c\u062f\u06cc\u062f</b></div>\n      <div class=\"sub\">\u0628\u0631\u0627\u06cc GitHub\u060c Cloudflare \u06cc\u0627 \u0647\u0631 API \u062f\u06cc\u06af\u0631\u06cc \u06a9\u0647 \u0631\u0628\u0627\u062a \u0628\u0627 \u062a\u0648\u06a9\u0646 \u062a\u0648 \u0628\u0647 \u0622\u0646 \u0648\u0635\u0644 \u0645\u06cc\u200c\u0634\u0648\u062f.</div>\n      <label>\u0646\u0627\u0645</label><input id=\"sv-name\" placeholder=\"\u0645\u062b\u0644\u0627\u064b github\">\n      <label>\u0622\u062f\u0631\u0633 \u067e\u0627\u06cc\u0647 (https)</label><input id=\"sv-base\" placeholder=\"https://api.github.com\">\n      <label>\u062a\u0648\u06a9\u0646</label><input id=\"sv-token\" type=\"password\" placeholder=\"\u062a\u0648\u06a9\u0646 \u0633\u0631\u0648\u06cc\u0633\">\n      <button class=\"btn primary block\" id=\"sv-add\" style=\"margin-top:8px\">\u0627\u062a\u0635\u0627\u0644</button>\n    </div>\n    <div class=\"card\">\n      ${r.items.length ? r.items.map(s=>`\n        <div class=\"list-item\">\n          <div><b>${esc(s.name)}</b><div class=\"small\">${esc(s.base_url)}</div></div>\n          <button class=\"btn danger del-sv\" data-n=\"${esc(s.name)}\">\u062d\u0630\u0641</button>\n        </div>`).join(\"\") : '<div class=\"small\">\u0633\u0631\u0648\u06cc\u0633\u06cc \u0645\u062a\u0635\u0644 \u0646\u06cc\u0633\u062a.</div>'}\n    </div>\n  `);\n  document.getElementById('sv-add').onclick = async () => {\n    const name = document.getElementById('sv-name').value.trim();\n    const base = document.getElementById('sv-base').value.trim();\n    const token = document.getElementById('sv-token').value.trim();\n    if (!name || !base || !token) return err(\"\u0647\u0645\u0647\u200c\u06cc \u0641\u06cc\u0644\u062f\u0647\u0627 \u0644\u0627\u0632\u0645 \u0627\u0633\u062a.\");\n    try { await api(\"POST\",\"/api/services\",{name, base, token}); toast(\"\u0645\u062a\u0635\u0644 \u0634\u062f\"); renderServices(); } catch(e){ err(e.message); }\n  };\n  document.querySelectorAll('.del-sv').forEach(b => b.onclick = async () => {\n    if (!confirm(\"\u0642\u0637\u0639 \u0627\u062a\u0635\u0627\u0644 \"+b.dataset.n+\"\u061f\")) return;\n    try { await api(\"DELETE\",\"/api/services/\"+b.dataset.n); renderServices(); } catch(e){ err(e.message); }\n  });\n}\n\n// ---------------- \u062a\u0646\u0638\u06cc\u0645\u0627\u062a ----------------\nasync function renderSettings(){\n  const [state, persona] = await Promise.all([api(\"GET\",\"/api/state\"), api(\"GET\",\"/api/persona\")]);\n  setView(`\n    <div class=\"card\">\n      <div class=\"row\"><span>\u0646\u0645\u0627\u06cc\u0634 \u0646\u0627\u0645 \u0645\u062f\u0644 \u0632\u06cc\u0631 \u067e\u0627\u0633\u062e\u200c\u0647\u0627</span><input type=\"checkbox\" id=\"sw-model\" ${state.flags.showModel?'checked':''}></div>\n      <div class=\"row\"><span>\u0646\u0645\u0627\u06cc\u0634 \u00ab\u06cc\u0627\u062f \u06af\u0631\u0641\u062a\u0645\u00bb \u0628\u0639\u062f \u0627\u0632 \u06cc\u0627\u062f\u06af\u06cc\u0631\u06cc</span><input type=\"checkbox\" id=\"sw-learn\" ${state.flags.showLearning?'checked':''}></div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0634\u062e\u0635\u06cc\u062a \u0631\u0628\u0627\u062a</b></div>\n      <textarea id=\"persona-text\" placeholder=\"${esc(persona.default)}\">${esc(persona.persona)}</textarea>\n      <div class=\"btn-row\" style=\"margin-top:8px\">\n        <button class=\"btn primary\" id=\"persona-save\">\u0630\u062e\u06cc\u0631\u0647</button>\n        <button class=\"btn\" id=\"persona-reset\">\u0628\u0627\u0632\u06af\u0634\u062a \u0628\u0647 \u067e\u06cc\u0634\u200c\u0641\u0631\u0636</button>\n      </div>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u0628\u06a9\u0627\u067e \u0648 \u0628\u0627\u0632\u06af\u0631\u062f\u0627\u0646\u06cc (\u06af\u06cc\u062a\u200c\u0647\u0627\u0628)</b></div>\n      <div class=\"btn-row\">\n        <button class=\"btn\" id=\"do-backup\" ${state.flags.github?'':'disabled'}>\u0628\u06a9\u0627\u067e \u0641\u0648\u0631\u06cc</button>\n        <button class=\"btn\" id=\"do-restore\" ${state.flags.github?'':'disabled'}>\u0628\u0627\u0632\u06af\u0631\u062f\u0627\u0646\u06cc</button>\n      </div>\n      ${state.flags.github?'':'<div class=\"small\" style=\"margin-top:6px\">GITHUB_TOKEN \u0648 GITHUB_REPO \u062a\u0646\u0638\u06cc\u0645 \u0646\u0634\u062f\u0647.</div>'}\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u067e\u06cc\u0634\u200c\u0646\u0648\u06cc\u0633\u200c\u0647\u0627\u06cc \u0646\u0627\u062a\u0645\u0627\u0645</b></div>\n      <div class=\"small\">${state.counts.drafts} \u0641\u0627\u06cc\u0644 \u0646\u06cc\u0645\u0647\u200c\u062a\u0645\u0627\u0645</div>\n      <button class=\"btn danger\" id=\"clear-drafts\" style=\"margin-top:8px\">\u067e\u0627\u06a9 \u06a9\u0631\u062f\u0646 \u0647\u0645\u0647</button>\n    </div>\n    <div class=\"card\">\n      <div class=\"hdr\"><b>\u062e\u0637\u0631\u0646\u0627\u06a9</b></div>\n      <button class=\"btn danger block\" id=\"clear-history\">\u067e\u0627\u06a9 \u06a9\u0631\u062f\u0646 \u062a\u0627\u0631\u06cc\u062e\u0686\u0647\u200c\u06cc \u06af\u0641\u062a\u06af\u0648</button>\n    </div>\n  `);\n  document.getElementById('sw-model').onchange = (e) => api(\"POST\",\"/api/settings\",{showModel:e.target.checked}).then(()=>toast(\"\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\")).catch(x=>err(x.message));\n  document.getElementById('sw-learn').onchange = (e) => api(\"POST\",\"/api/settings\",{showLearning:e.target.checked}).then(()=>toast(\"\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\")).catch(x=>err(x.message));\n  document.getElementById('persona-save').onclick = async () => {\n    try { await api(\"POST\",\"/api/persona\",{persona:document.getElementById('persona-text').value}); toast(\"\u0630\u062e\u06cc\u0631\u0647 \u0634\u062f\"); } catch(e){ err(e.message); }\n  };\n  document.getElementById('persona-reset').onclick = async () => {\n    try { await api(\"POST\",\"/api/persona\",{persona:\"\"}); toast(\"\u0628\u0627\u0632\u06af\u0634\u062a \u0628\u0647 \u067e\u06cc\u0634\u200c\u0641\u0631\u0636\"); renderSettings(); } catch(e){ err(e.message); }\n  };\n  document.getElementById('do-backup').onclick = async (e) => {\n    e.target.disabled=true;\n    try { await api(\"POST\",\"/api/backup\",{}); toast(\"\u0628\u06a9\u0627\u067e \u06af\u0631\u0641\u062a\u0647 \u0634\u062f\"); } catch(x){ err(x.message); }\n    e.target.disabled=false;\n  };\n  document.getElementById('do-restore').onclick = async (e) => {\n    if (!confirm(\"\u062d\u0627\u0641\u0638\u0647 \u0648 \u0627\u0633\u06a9\u06cc\u0644\u200c\u0647\u0627\u06cc \u0641\u0639\u0644\u06cc \u062c\u0627\u06cc\u06af\u0632\u06cc\u0646 \u0645\u06cc\u200c\u0634\u0648\u0646\u062f. \u0627\u062f\u0627\u0645\u0647\u061f\")) return;\n    e.target.disabled=true;\n    try { const r = await api(\"POST\",\"/api/restore\",{}); toast(`\u0628\u0627\u0632\u06af\u0631\u062f\u0627\u0646\u06cc \u0634\u062f: ${r.result.memories} \u062d\u0627\u0641\u0638\u0647\u060c ${r.result.skills} \u0627\u0633\u06a9\u06cc\u0644`); } catch(x){ err(x.message); }\n    e.target.disabled=false;\n  };\n  document.getElementById('clear-drafts').onclick = async () => {\n    try { await api(\"POST\",\"/api/drafts/clear\",{}); toast(\"\u067e\u0627\u06a9 \u0634\u062f\"); renderSettings(); } catch(e){ err(e.message); }\n  };\n  document.getElementById('clear-history').onclick = async () => {\n    if (!confirm(\"\u06a9\u0644 \u062a\u0627\u0631\u06cc\u062e\u0686\u0647\u200c\u06cc \u06af\u0641\u062a\u06af\u0648 \u067e\u0627\u06a9 \u0634\u0648\u062f\u061f (\u062d\u0627\u0641\u0638\u0647 \u0648 \u0627\u0633\u06a9\u06cc\u0644\u200c\u0647\u0627 \u0645\u06cc\u200c\u0645\u0627\u0646\u0646\u062f)\")) return;\n    try { await api(\"POST\",\"/api/history/clear\",{}); toast(\"\u067e\u0627\u06a9 \u0634\u062f\"); } catch(e){ err(e.message); }\n  };\n}\n\nrenderTabs();\nload();\n</script>\n</body>\n</html>\n";
